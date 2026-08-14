@@ -1,3 +1,10 @@
+zerotier-one (1.16.2+instinctual1) unstable; urgency=medium
+
+  * Use Linux IFF_MULTI_QUEUE TAP descriptors for multithreaded operation.
+  * Preserve per-flow packet ordering while retaining parallel TAP processing.
+
+ -- Instinctual Engineering <engineering@instinctual.com>  Fri, 14 Aug 2026 14:27:40 -0700
+
 zerotier-one (1.16.2) unstable; urgency=medium
 
   * See RELEASE-NOTES.md for release notes.
