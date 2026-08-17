@@ -1,3 +1,9 @@
+zerotier-one (1.16.2+instinctual3) unstable; urgency=medium
+
+  * Increase physical UDP send buffers to 2 MiB for burst headroom.
+
+ -- Instinctual Engineering <engineering@instinctual.com>  Mon, 17 Aug 2026 14:51:43 -0700
+
 zerotier-one (1.16.2+instinctual2) unstable; urgency=medium
 
   * Increase physical UDP receive buffers to absorb short traffic bursts.

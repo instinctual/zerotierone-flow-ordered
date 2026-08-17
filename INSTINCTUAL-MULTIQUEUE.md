@@ -46,10 +46,17 @@ No additional configuration key is introduced by this patch.
 
 ## Physical UDP socket buffers
 
-The physical UDP sockets request a 4 MiB receive buffer and a 1 MiB send
+The physical UDP sockets request a 4 MiB receive buffer and a 2 MiB send
 buffer. The larger receive buffer provides headroom for short packet bursts
-before ZeroTier's receive loop drains the socket. The send buffer remains at
-the upstream 1 MiB request to avoid adding unnecessary transmit queueing.
+before ZeroTier's receive loop drains the socket. Doubling the upstream send
+buffer similarly absorbs short bursts produced faster than the operating
+system's transmit path can drain them, while limiting additional transmit
+queue capacity for low-latency workloads.
+
+Additional send capacity can hold more packets during sustained downstream
+congestion. Low-latency deployments should monitor `UdpSndbufErrors` and socket
+`Send-Q`; a persistent queue indicates that the underlying bottleneck should be
+addressed instead of adding more buffering.
 
 Operating systems may cap or account for these requests differently. Linux,
 for example, reports twice the requested value for `SO_RCVBUF` and `SO_SNDBUF`
@@ -58,6 +65,6 @@ requested receive size.
 
 ## Package version
 
-The Debian package is versioned `1.16.2+instinctual2` so it upgrades cleanly
+The Debian package is versioned `1.16.2+instinctual3` so it upgrades cleanly
 from the official `1.16.2` package while retaining the upstream application
 version.
