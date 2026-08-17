@@ -44,8 +44,20 @@ Use the normal ZeroTier `local.conf` settings:
 
 No additional configuration key is introduced by this patch.
 
+## Physical UDP socket buffers
+
+The physical UDP sockets request a 4 MiB receive buffer and a 1 MiB send
+buffer. The larger receive buffer provides headroom for short packet bursts
+before ZeroTier's receive loop drains the socket. The send buffer remains at
+the upstream 1 MiB request to avoid adding unnecessary transmit queueing.
+
+Operating systems may cap or account for these requests differently. Linux,
+for example, reports twice the requested value for `SO_RCVBUF` and `SO_SNDBUF`
+to include kernel bookkeeping. The host's `net.core.rmem_max` must permit the
+requested receive size.
+
 ## Package version
 
-The Debian package is versioned `1.16.2+instinctual1` so it upgrades cleanly
+The Debian package is versioned `1.16.2+instinctual2` so it upgrades cleanly
 from the official `1.16.2` package while retaining the upstream application
 version.
