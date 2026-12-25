@@ -1,4 +1,41 @@
-# ZeroTier - Global Area Networking
+# ZeroTier One 1.16.2 — Instinctual Linux fork
+
+This fork targets ordered delivery at the Linux TAP interface for
+bidirectional UDP traffic. It is based on upstream ZeroTier One 1.16.2.
+The current Debian candidate is `1.16.2+instinctual5+ubuntu<release>`;
+`zerotier-one -v` still reports `1.16.2`.
+
+## What's different in this fork
+
+With multicore enabled, each active TAP queue has its own reader. Replies
+enter Linux through a separate descriptor so they do not steer all flows
+back to queue zero. This addresses ordering at the TAP boundary, not packet
+reordering elsewhere on a network.
+
+The daemon requests 4 MiB receive and 2 MiB send buffers on physical UDP
+sockets. Each Linux startup raises only lower host-wide `net.core.rmem_max`
+and `net.core.wmem_max` values. It leaves higher ceilings and both defaults
+alone. The startup log reports minimum grants across sockets and warns if
+Linux caps them. These settings do not depend on multicore mode.
+
+For a six-logical-CPU test host, start with these `local.conf` settings:
+
+```json
+{
+  "settings": {
+    "multicoreEnabled": true,
+    "concurrency": 4,
+    "cpuPinningEnabled": false
+  }
+}
+```
+
+See [Linux configuration and diagnostics](INSTINCTUAL-MULTIQUEUE.md)
+for queue selection, buffer accounting and how to check grants.
+The [build handoff](HANDOFF.md) records Ubuntu 24.04.4 and 26.04 amd64
+candidate checksums, test results and remaining validation. The DEBs are
+local build artifacts, not part of this repository. The download links
+below refer to upstream ZeroTier, not these patched builds.
 
 ## Quick Links
 

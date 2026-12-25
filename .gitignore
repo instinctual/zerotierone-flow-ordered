@@ -62,6 +62,7 @@ zt1-src.tar.gz
 
 # Miscellaneous temporaries, build files, etc.
 /zerotier-tap-test
+/HANDOFF.local.md
 ext/installfiles/windows/*.back*.aip
 tcp-proxy/tcp-proxy
 rustybits/target
