@@ -396,12 +396,6 @@ bool LinuxEthernetTap::enabled() const
 	return _enabled && _run;
 }
 
-static bool ___removeIp(const std::string& _dev, const InetAddress& ip)
-{
-	LinuxNetLink::getInstance().removeAddress(ip, _dev.c_str());
-	return true;
-}
-
 bool LinuxEthernetTap::addIps(std::vector<InetAddress> ips)
 {
 #ifdef __SYNOLOGY__
@@ -430,60 +424,133 @@ bool LinuxEthernetTap::addIps(std::vector<InetAddress> ips)
 			ip6++;
 		}
 	}
-	OSUtils::writeFile(filepath.c_str(), cfg_contents.c_str(), cfg_contents.length());
+	bool ok = OSUtils::writeFile(filepath.c_str(), cfg_contents.c_str(), cfg_contents.length());
 	// Finally, add IPs
-	for (int i = 0; i < (int)ips.size(); i++) {
-		LinuxNetLink::getInstance().addAddress(ips[i], _dev.c_str());
-	}
-	return true;
+	for (const auto& ip : ips)
+		if (! addIp(ip))
+			ok = false;
+	return ok;
 #endif	 // __SYNOLOGY__
 	return false;
 }
 
 bool LinuxEthernetTap::addIp(const InetAddress& ip)
 {
-	if (! ip)
+	if (! ip.netmaskBitsValid() || ! _refreshIps())
 		return false;
-
-	std::vector<InetAddress> allIps(ips());
-	if (std::binary_search(allIps.begin(), allIps.end(), ip))
+	if (_hasIp(ip))
 		return true;
 
-	// Remove and reconfigure if address is the same but netmask is different
-	for (std::vector<InetAddress>::iterator i(allIps.begin()); i != allIps.end(); ++i) {
-		if (i->ipsEqual(ip))
-			___removeIp(_dev, *i);
+	// A prefix change requires removing the old address first. Removal can
+	// refresh the cache, so don't hold iterators into it across the call.
+	const auto allIps = _ifaddrs;
+	for (const auto& old : allIps) {
+		if (old.ipsEqual(ip) && ! removeIp(old))
+			return false;
 	}
 
-	LinuxNetLink::getInstance().addAddress(ip, _dev.c_str());
-
-	return true;
+	// Even a missing ACK can mean the change took effect, or another
+	// writer got there first. Only accept an exact match on readback.
+	_lastIfAddrsUpdate = 0;
+	return LinuxNetLink::getInstance().addAddress(ip, _dev.c_str()) || (_refreshIps() && _hasIp(ip));
 }
 
 bool LinuxEthernetTap::removeIp(const InetAddress& ip)
 {
-	if (! ip)
+	// A stale negative must not release ownership of a withdrawn address.
+	if (! _hasIp(ip))
+		_lastIfAddrsUpdate = 0;
+	if (! ip.netmaskBitsValid() || ! _refreshIps())
+		return false;
+	if (! _hasIp(ip))
 		return true;
-	std::vector<InetAddress> allIps(ips());
-	if (std::find(allIps.begin(), allIps.end(), ip) != allIps.end()) {
-		if (___removeIp(_dev, ip))
-			return true;
+	_lastIfAddrsUpdate = 0;
+	return LinuxNetLink::getInstance().removeAddress(ip, _dev.c_str()) || (_refreshIps() && ! _hasIp(ip));
+}
+
+const std::vector<InetAddress>& LinuxEthernetTap::syncManagedIps(const std::vector<InetAddress>& configured)
+{
+	// addIp replaces a different prefix on the same IP. Pick the most
+	// specific prefix once per configuration, independent of input order.
+	_desiredIps.clear();
+	for (const auto& ip : configured) {
+		if (! ip.netmaskBitsValid())
+			continue;
+		auto same = std::find_if(_desiredIps.begin(), _desiredIps.end(), [&ip](const InetAddress& other) { return other.ipsEqual(ip); });
+		if (same == _desiredIps.end())
+			_desiredIps.push_back(ip);
+		else if (ip.netmaskBits() > same->netmaskBits())
+			*same = ip;
 	}
-	return false;
+	std::sort(_desiredIps.begin(), _desiredIps.end());
+	syncManagedIps();
+	return _desiredIps;
+}
+
+void LinuxEthernetTap::syncManagedIps()
+{
+	const auto& desired = _desiredIps;
+	if (desired.empty() && _managedIps.empty())
+		return;
+	if (! _refreshIps()) {
+		fprintf(stderr, "ERROR: unable to read IP addresses on %s: %s\n", _dev.c_str(), strerror(errno));
+		return;
+	}
+	// Reuse the interface snapshot on periodic refreshes; no allocation
+	// or writes if in sync.
+	if (_managedIps == desired && std::includes(_ifaddrs.begin(), _ifaddrs.end(), desired.begin(), desired.end()))
+		return;
+
+	char buf[64];
+	std::vector<InetAddress> managed;
+	managed.reserve(desired.size());
+	for (const auto& ip : _managedIps) {
+		if (! std::binary_search(desired.begin(), desired.end(), ip) && ! removeIp(ip)) {
+			fprintf(stderr, "ERROR: unable to remove IP address %s on %s\n", ip.toString(buf), _dev.c_str());
+			managed.push_back(ip);   // Still ours to remove next time.
+		}
+	}
+	// Removing an IPv4 primary can also remove secondary addresses. Check
+	// the live set after removals, not just the previous configuration.
+	const auto pending = managed.size();
+	for (const auto& ip : desired) {
+		// Don't retry a failed prefix removal again inside addIp().
+		if (pending && std::any_of(managed.begin(), managed.begin() + pending, [&ip](const InetAddress& old) { return old.ipsEqual(ip); }))
+			continue;
+		if (addIp(ip))
+			managed.push_back(ip);
+		else {
+			fprintf(stderr, "ERROR: unable to add IP address %s on %s\n", ip.toString(buf), _dev.c_str());
+			// The kernel may have applied even the first add before both
+			// ACK and readback failed. Retain it for verified withdrawal.
+			if (! _lastIfAddrsUpdate)
+				managed.push_back(ip);
+		}
+	}
+	_managedIps.swap(managed);
 }
 
 std::vector<InetAddress> LinuxEthernetTap::ips() const
 {
-	uint64_t now = OSUtils::now();
+	return _refreshIps() ? _ifaddrs : std::vector<InetAddress>();
+}
 
-	if ((now - _lastIfAddrsUpdate) <= GETIFADDRS_CACHE_TIME) {
-		return _ifaddrs;
-	}
-	_lastIfAddrsUpdate = now;
+bool LinuxEthernetTap::_hasIp(const InetAddress& ip) const
+{
+	return std::binary_search(_ifaddrs.begin(), _ifaddrs.end(), ip);
+}
+
+bool LinuxEthernetTap::_refreshIps() const
+{
+	const uint64_t now = OSUtils::now();
+	if (_lastIfAddrsUpdate && (now - _lastIfAddrsUpdate) <= GETIFADDRS_CACHE_TIME)
+		return true;
 
 	struct ifaddrs* ifa = (struct ifaddrs*)0;
-	if (getifaddrs(&ifa))
-		return std::vector<InetAddress>();
+	if (getifaddrs(&ifa)) {
+		_lastIfAddrsUpdate = 0;
+		return false;
+	}
 
 	std::vector<InetAddress> r;
 
@@ -514,9 +581,9 @@ std::vector<InetAddress> LinuxEthernetTap::ips() const
 	std::sort(r.begin(), r.end());
 	r.erase(std::unique(r.begin(), r.end()), r.end());
 
-	_ifaddrs = r;
-
-	return r;
+	_ifaddrs.swap(r);
+	_lastIfAddrsUpdate = now;
+	return true;
 }
 
 void LinuxEthernetTap::put(const MAC& from, const MAC& to, unsigned int etherType, const void* data, unsigned int len)

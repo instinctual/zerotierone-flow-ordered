@@ -5,7 +5,7 @@
 
 // Standalone Linux integration test. Requires iproute2 and multiqueue /dev/net/tun.
 // make -f make-linux.mk zerotier-tap-test
-// sudo ./zerotier-tap-test --new-netns   (or no arguments in a NIC-free zt5-disposable VM)
+// sudo ./zerotier-tap-test --new-netns   (or no arguments in a NIC-free zt6-disposable VM)
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -22,6 +23,7 @@
 #include "../../osdep/LinuxEthernetTap.hpp"
 #include "../../osdep/LinuxNetLink.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -67,9 +69,9 @@ void isolate(int argc, char** argv)
 	else {
 		std::ifstream cmdline("/proc/cmdline");
 		std::string word;
-		while (cmdline >> word && word != "zt5-disposable") {}
-		if (argc != 1 || word != "zt5-disposable")
-			fail("requires a zt5-disposable VM or explicit --new-netns");
+		while (cmdline >> word && word != "zt6-disposable") {}
+		if (argc != 1 || word != "zt6-disposable")
+			fail("requires a zt6-disposable VM or explicit --new-netns");
 	}
 	auto* interfaces = if_nameindex();
 	if (! interfaces || ! interfaces[0].if_index || std::strcmp(interfaces[0].if_name, "lo") || interfaces[1].if_index)
@@ -107,6 +109,146 @@ void configure(int fd, const std::string& dev)
 	sockaddr_in addr { AF_INET, htons(localPort), { localIp }, {} };
 	if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev.c_str(), dev.size() + 1) || bind(fd, (sockaddr*)&addr, sizeof(addr)))
 		fail("cannot bind local UDP endpoint to TAP");
+}
+
+struct TestTap : LinuxEthernetTap {
+	using LinuxEthernetTap::LinuxEthernetTap;
+	unsigned int removals = 0;
+	bool loseAddResult = false;
+	bool addIp(const ZeroTier::InetAddress& addr) override
+	{
+		// Simulate losing the ACK and readback after a real first add:
+		// the cache is invalid but the address is installed.
+		return LinuxEthernetTap::addIp(addr) && ! loseAddResult;
+	}
+	bool removeIp(const ZeroTier::InetAddress& addr) override
+	{
+		++removals;
+		return LinuxEthernetTap::removeIp(addr);
+	}
+};
+
+void checkManagedIps(TestTap& tap)
+{
+	using ZeroTier::InetAddress;
+	auto& netlink = ZeroTier::LinuxNetLink::getInstance();
+	const auto dev = tap.deviceName();
+	const InetAddress original("198.51.100.9/24"), changed("198.51.100.9/28"), local("192.0.2.1/30");
+	auto has = [&tap](const InetAddress& addr) {
+		const auto ips = tap.ips();
+		return std::binary_search(ips.begin(), ips.end(), addr);
+	};
+	if (! has(local) || has(original))
+		fail("unexpected initial TAP addresses");
+
+	// Check the live route table, not the listener's asynchronous cache.
+	const InetAddress target("203.0.113.0/24"), gateway("192.0.2.2");
+	auto routeDevice = [] {
+		std::ifstream table("/proc/net/route");
+		std::string line;
+		while (std::getline(table, line)) {
+			char name[IFNAMSIZ] = {};
+			unsigned int dest = 0;
+			if (std::sscanf(line.c_str(), "%15s %x", name, &dest) == 2 && dest == htonl(0xcb007100))
+				return std::string(name);
+		}
+		return std::string();
+	};
+	netlink.addRoute(target, gateway, local, "missing-zt6");
+	if (! routeDevice().empty())
+		fail("installed a managed route without its requested interface");
+	netlink.addRoute(target, gateway, local, dev.c_str());
+	if (routeDevice() != dev)
+		fail("managed route missing on new TAP");
+	netlink.delRoute(target, gateway, local, "missing-zt6");
+	if (routeDevice() != dev)
+		fail("removed a managed route through the wrong interface");
+	netlink.delRoute(target, gateway, local, dev.c_str());
+	if (! routeDevice().empty())
+		fail("managed route withdrawal failed");
+	netlink.addRoute(target, InetAddress(), local, dev.c_str());
+	if (routeDevice() != dev)
+		fail("source-qualified route missing on new TAP");
+	netlink.delRoute(target, InetAddress(), local, dev.c_str());
+	if (! routeDevice().empty())
+		fail("source-qualified route withdrawal failed");
+
+	// Race another writer against the warm cache in both directions.
+	ip("addr", "add", "198.51.100.9/24", "dev", dev.c_str());
+	if (! tap.addIp(original) || ! has(original))
+		fail("concurrent address add did not converge");
+	ip("addr", "del", "198.51.100.9/24", "dev", dev.c_str());
+	if (! tap.removeIp(original) || has(original))
+		fail("concurrent address removal did not converge");
+
+	tap.syncManagedIps({ original });
+	if (! has(original) || ! tap.addIp(original))
+		fail("managed address not immediately visible or idempotent");
+	if (tap.addIp(InetAddress("198.51.100.9/33")) || ! has(original))
+		fail("invalid prefix replaced a working address");
+	if (! tap.addIp(changed) || has(original) || ! has(changed))
+		fail("TAP prefix replacement failed");
+	tap.syncManagedIps({ original });
+	if (! has(original) || has(changed) || ! tap.removeIp(original) || has(original))
+		fail("managed prefix reconciliation or immediate removal failed");
+	tap.syncManagedIps();
+	if (! has(original))
+		fail("unchanged configuration did not restore missing address");
+
+	// Temporarily deny this test process new sockets, including readback.
+	// Existing TAP readers poll two descriptors and must keep working.
+	struct rlimit saved;
+	if (getrlimit(RLIMIT_NOFILE, &saved))
+		fail("cannot read descriptor limit");
+	const struct rlimit limited { 3, saved.rlim_max };
+	if (setrlimit(RLIMIT_NOFILE, &limited))
+		fail("cannot simulate address withdrawal failure");
+	std::fprintf(stderr, "Expect one managed address error while sockets are unavailable\n");
+	tap.syncManagedIps({});
+	if (setrlimit(RLIMIT_NOFILE, &saved) || ! has(original))
+		fail("failed withdrawal lost the original address");
+	tap.syncManagedIps();
+	if (has(original) || ! has(local))
+		fail("managed withdrawal retry changed the wrong addresses");
+
+	// Prime a negative cache, then restore the managed address behind the
+	// TAP's back. Verify withdrawal through the kernel, not the same cache.
+	tap.syncManagedIps({ original });
+	if (! tap.removeIp(original) || has(original) || ! netlink.addAddress(original, dev.c_str()))
+		fail("could not stage stale negative address snapshot");
+	tap.syncManagedIps({});
+	if (! netlink.addAddress(original, dev.c_str()) || ! netlink.removeAddress(original, dev.c_str()))
+		fail("withdrawal forgot an address hidden by a stale negative cache");
+
+	std::fprintf(stderr, "Expect one managed address error for a lost add result\n");
+	tap.loseAddResult = true;
+	tap.syncManagedIps({ original });
+	tap.loseAddResult = false;
+	if (! has(original))
+		fail("could not stage lost first-add result");
+	tap.syncManagedIps({});
+	if (has(original))
+		fail("withdrawal lost an uncertain first add");
+
+	const auto& selected = tap.syncManagedIps({ original, changed });
+	if (selected.size() != 1 || selected.front() != changed || ! has(changed) || has(original))
+		fail("conflicting prefixes did not select the most specific prefix");
+	const auto removals = tap.removals;
+	tap.syncManagedIps();
+	tap.syncManagedIps({ changed, original });
+	tap.syncManagedIps({ original, changed, InetAddress("198.51.100.9/33") });
+	tap.syncManagedIps();
+	if (tap.removals != removals || ! has(changed) || has(original))
+		fail("periodic refresh or reordered configuration churned prefixes");
+	tap.syncManagedIps({});
+
+	// Exercise real positive and negative IPv6 ACKs without TAP readback
+	// masking a missing or incorrectly matched reply.
+	const InetAddress v6("2001:db8::9/64");
+	if (! netlink.addAddress(v6, dev.c_str()) || netlink.addAddress(v6, dev.c_str()) || errno != EEXIST)
+		fail("unexpected IPv6 add or duplicate ACK");
+	if (! netlink.removeAddress(v6, dev.c_str()) || netlink.removeAddress(v6, dev.c_str()) || errno != EADDRNOTAVAIL)
+		fail("unexpected IPv6 removal or missing-address ACK");
 }
 
 struct Packet {
@@ -177,11 +319,14 @@ void exercise(unsigned int round)
 {
 	Observer state;
 	// /dev/null cannot contain a legacy devicemap: always use the generated name.
-	auto tap = std::make_unique<LinuxEthernetTap>("/dev/null", 4, false, localMac, mtu, 0, 0x12340000ULL + round, "integration", Observer::receive, &state);
+	const unsigned int workers = round <= 3 ? 2 : 4;
+	auto tap = std::make_unique<TestTap>("/dev/null", workers, false, localMac, mtu, 0, 0x12340000ULL + round, "integration", Observer::receive, &state);
 	const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	if (fd < 0)
 		fail("cannot create UDP socket");
 	configure(fd, tap->deviceName());
+	if (round == 1)
+		checkManagedIps(*tap);
 	auto send = [fd](unsigned int flow, uint32_t sequence) {
 		sockaddr_in peer { AF_INET, htons(peerPort + flow), { peerIp }, {} };
 		return sendto(fd, &sequence, sizeof(sequence), MSG_DONTWAIT, (sockaddr*)&peer, sizeof(peer));
@@ -261,7 +406,7 @@ try {
 	isolate(argc, argv);
 	(void)ZeroTier::LinuxNetLink::getInstance();   // Process-lifetime netlink socket.
 	const auto baseline = fdCount();
-	for (unsigned int round = 1; round <= 3; ++round) {
+	for (unsigned int round = 1; round <= 6; ++round) {
 		exercise(round);
 		if (fdCount() != baseline)
 			fail("file descriptor count changed after teardown");

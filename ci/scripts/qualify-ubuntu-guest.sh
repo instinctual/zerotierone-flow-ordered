@@ -1,15 +1,15 @@
 #!/bin/bash
 # Destructive guest-only lifecycle test. Boot a throwaway machine with only lo.
-# Boot with >=5 vCPUs and zt5-disposable. Preload sysctl.d with RX/TX maxima
+# Boot with four vCPUs and zt6-disposable. Preload sysctl.d with RX/TX maxima
 # 212992/262144 and defaults 180224/184320; install iproute2, strace and kmod.
 # /test holds both DEBs, the matching TAP test, single.conf, multicore.conf
 # and readonly.conf (ProtectKernelTunables=yes). Both configs use 127.0.0.1
-# and ::1 with secondaryPort 19993 and port mapping off. Only +5 uses 4 workers.
+# and ::1 with secondaryPort 19993 and port mapping off. +6 uses 2 workers.
 set -Eeuo pipefail
-grep -qw zt5-disposable /proc/cmdline
+grep -qw zt6-disposable /proc/cmdline
 test "$(systemd-detect-virt --vm)" = kvm || test "$(systemd-detect-virt --vm)" = qemu
 test "$(ls /sys/class/net)" = lo
-test "$(nproc)" -ge 5
+test "$(nproc)" -eq 4
 cd /test
 trap 'echo "ZT QUALIFICATION FAILED at $LINENO: $BASH_COMMAND"; journalctl -b -u zerotier-one -n 25 --no-pager; ss -uanmp; systemctl --no-block poweroff' ERR
 uname -r
@@ -46,7 +46,7 @@ verify() {
         test "$(wc -l <<<"$grants")" -eq 1
         grep -q "SO_RCVBUF requested=4194304 actual=$rcv;" <<<"$grants" || grep -q "SO_RCVBUF requested=4194304 actual=$rcv (WARNING: capped" <<<"$grants"
         grep -q 'sockets=4, minimum bytes' <<<"$grants"
-        test "$(grep -c 'Created post-decode packet ingestion thread' <<<"$journal")" -eq 4
+        test "$(grep -c 'Created post-decode packet ingestion thread' <<<"$journal")" -eq 2
         grep -q "SO_SNDBUF requested=2097152 actual=$snd" <<<"$grants"
         if [[ "$type" == readonly-low* ]]; then
             test "$(grep -o 'WARNING: capped' <<<"$grants" | wc -l)" = 2
@@ -70,16 +70,16 @@ fi
 test ! -e /var/lib/zerotier-one/identity.secret
 /test/zerotier-tap-test
 install -Dm644 /test/single.conf /var/lib/zerotier-one/local.conf
-dpkg -i ./zerotier-one_*instinctual4*.deb
+dpkg -i ./zerotier-one_*instinctual5*.deb
 verify baseline 4194304 2097152 8388608 4194304
 # Leave the baseline's unmodified single-core path before enabling the new workers.
 install -m 0644 /test/multicore.conf /var/lib/zerotier-one/local.conf
 sysctl -w net.core.rmem_max=212992 net.core.wmem_max=262144
 old=$(mainpid)
 cp /var/lib/zerotier-one/identity.public /test/old.public
-dpkg -i ./zerotier-one_*instinctual5*.deb
+dpkg -i ./zerotier-one_*instinctual6*.deb
 test "$(mainpid)" != "$old"
-dpkg -s zerotier-one | grep '^Version: 1.16.2+instinctual5+ubuntu'
+dpkg -s zerotier-one | grep '^Version: 1.16.2+instinctual6+ubuntu'
 systemctl is-enabled "$service"
 verify upgrade 4194304 2097152 8388608 4194304
 cmp /var/lib/zerotier-one/identity.public /test/old.public

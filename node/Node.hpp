@@ -22,6 +22,7 @@
 #include "RuntimeEnvironment.hpp"
 #include "SelfAwareness.hpp"
 
+#include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
 #include <vector>
@@ -92,7 +93,7 @@ class Node : public NetworkController::Sender {
 
 	inline int64_t now() const
 	{
-		return _now;
+		return _now.load(std::memory_order_relaxed);
 	}
 
 	inline bool putPacket(void* tPtr, const int64_t localSocket, const InetAddress& addr, const void* data, unsigned int len, unsigned int ttl = 0)
@@ -208,6 +209,7 @@ class Node : public NetworkController::Sender {
 	{
 		const unsigned long pid2 = (unsigned long)(packetId >> 32);
 		const unsigned long bucket = (unsigned long)(pid2 & ZT_EXPECTING_REPLIES_BUCKET_MASK1);
+		Mutex::Lock _l(_expectingRepliesTo_m[bucket]);
 		_expectingRepliesTo[bucket][_expectingRepliesToBucketPtr[bucket]++ & ZT_EXPECTING_REPLIES_BUCKET_MASK2] = (uint32_t)pid2;
 	}
 
@@ -225,6 +227,7 @@ class Node : public NetworkController::Sender {
 	{
 		const uint32_t pid2 = (uint32_t)(packetId >> 32);
 		const unsigned long bucket = (unsigned long)(pid2 & ZT_EXPECTING_REPLIES_BUCKET_MASK1);
+		Mutex::Lock _l(_expectingRepliesTo_m[bucket]);
 		for (unsigned long i = 0; i <= ZT_EXPECTING_REPLIES_BUCKET_MASK2; ++i) {
 			if (_expectingRepliesTo[bucket][i] == pid2) {
 				return true;
@@ -355,7 +358,7 @@ class Node : public NetworkController::Sender {
 	Address _remoteTraceTarget;
 	enum Trace::Level _remoteTraceLevel;
 
-	volatile int64_t _now;
+	std::atomic<int64_t> _now;
 	int64_t _lastPingCheck;
 	int64_t _lastGratuitousPingCheck;
 	int64_t _lastHousekeepingRun;
@@ -363,6 +366,9 @@ class Node : public NetworkController::Sender {
 	volatile int64_t _prngState[2];
 	bool _online;
 	bool _lowBandwidthMode;
+
+	// Keep each bucket's cursor and slot update together, even across wraparound.
+	Mutex _expectingRepliesTo_m[ZT_EXPECTING_REPLIES_BUCKET_MASK1 + 1];
 };
 
 }	// namespace ZeroTier

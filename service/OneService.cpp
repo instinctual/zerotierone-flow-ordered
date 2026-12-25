@@ -133,6 +133,8 @@ using json = nlohmann::json;
 #include "../osdep/EthernetTap.hpp"
 #ifdef __WINDOWS__
 #include "../osdep/WindowsEthernetTap.hpp"
+#elif defined(__LINUX__) && ! defined(ZT_EXTOSDEP) && ! defined(ZT_SDK)
+#include "../osdep/LinuxEthernetTap.hpp"
 #endif
 
 #ifndef ZT_SOFTWARE_UPDATE_DEFAULT
@@ -3113,8 +3115,6 @@ class OneServiceImpl : public OneService {
 	// Apply or update managed IPs for a configured network (be sure n.tap exists)
 	void syncManagedStuff(NetworkState& n, bool syncIps, bool syncRoutes, bool syncDns)
 	{
-		char ipbuf[64];
-
 		// assumes _nets_m is locked
 		if (syncIps) {
 			std::vector<InetAddress> newManagedIps;
@@ -3133,6 +3133,8 @@ class OneServiceImpl : public OneService {
 			std::sort(newManagedIps.begin(), newManagedIps.end());
 			newManagedIps.erase(std::unique(newManagedIps.begin(), newManagedIps.end()), newManagedIps.end());
 
+#if ! defined(__LINUX__) || defined(ZT_EXTOSDEP) || defined(ZT_SDK)
+			char ipbuf[64];
 			for (std::vector<InetAddress>::iterator ip(n.managedIps().begin()); ip != n.managedIps().end(); ++ip) {
 				if (std::find(newManagedIps.begin(), newManagedIps.end(), *ip) == newManagedIps.end()) {
 					if (! n.tap()->removeIp(*ip))
@@ -3190,7 +3192,17 @@ class OneServiceImpl : public OneService {
 			}
 #endif
 			n.setManagedIps(newManagedIps);
+#else
+			// Suppress only routes implied by the prefixes actually selected.
+			n.setManagedIps(static_cast<LinuxEthernetTap&>(*n.tap()).syncManagedIps(newManagedIps));
+#endif
 		}
+
+#if defined(__LINUX__) && ! defined(ZT_EXTOSDEP) && ! defined(ZT_SDK)
+		else {
+			static_cast<LinuxEthernetTap&>(*n.tap()).syncManagedIps();
+		}
+#endif
 
 		if (syncRoutes) {
 			// Get tap device name (use LUID in hex on Windows) and IP addresses.
@@ -4214,7 +4226,12 @@ class OneServiceImpl : public OneService {
 		// working we can instantly "fail forward" to it and stop using TCP
 		// proxy fallback, which is slow.
 		PhySocket* preferred = localSocket == -1 ? nullptr : reinterpret_cast<PhySocket*>(static_cast<uintptr_t>(localSocket));
-		return _binder.udpSend(_phy, preferred, addr, data, len, ttl) ? 0 : -1;
+		if (_binder.udpSend(_phy, preferred, addr, data, len, ttl))
+			return 0;
+#ifdef __linux__
+		Metrics::udp_send_failed++;
+#endif
+		return -1;
 	}
 
 	inline void nodeVirtualNetworkFrameFunction(uint64_t nwid, void** nuptr, uint64_t sourceMac, uint64_t destMac, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len)

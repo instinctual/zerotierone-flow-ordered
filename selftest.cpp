@@ -58,6 +58,14 @@ using namespace ZeroTier;
 #define KNOWN_GOOD_IDENTITY                                                                                                                                                                                                                    \
 	"8e4df28b72:0:ac3d46abe0c21f3cfe7a6c8d6a85cfcffcb82fbd55af6a4d6350657c68200843fa2e16f9418bbd9702cae365f2af5fb4c420908b803a681d4daef6114d78a2d7:"                                                                                           \
 	"bd8dd6e4ce7022d2f812797a80c6ee8ad180dc4ebf301dec8b06d1be08832bddd63a2f1cfa7b2c504474c75bdc8898ba476ef92e8e2d0509f8441985171ff16e"
+#ifdef __LINUX__
+#include "ci/scripts/test-delivery-flow.hpp"
+#include "ci/scripts/test-delivery-workers.hpp"
+#ifndef ZT_EXTOSDEP
+#include "ci/scripts/test-linux-netlink.hpp"
+#endif
+#endif
+
 #define KNOWN_BAD_IDENTITY                                                                                                                                                                                                                     \
 	"9e4df28b72:0:ac3d46abe0c21f3cfe7a6c8d6a85cfcffcb82fbd55af6a4d6350657c68200843fa2e16f9418bbd9702cae365f2af5fb4c420908b803a681d4daef6114d78a2d7:"                                                                                           \
 	"bd8dd6e4ce7022d2f812797a80c6ee8ad180dc4ebf301dec8b06d1be08832bddd63a2f1cfa7b2c504474c75bdc8898ba476ef92e8e2d0509f8441985171ff16e"
@@ -1634,6 +1642,73 @@ static bool testPhyHighFd(Phy<TestPhyHandlers*>& phy, PhySocket* sock)
 }
 #endif
 
+static bool testPhyClosedSocketCleanup(Phy<TestPhyHandlers*>& phy, PhySocket* active, const struct sockaddr_in& destination, const char* payload)
+{
+	struct sockaddr_in addr = destination;
+	addr.sin_port = 0;
+	const struct sockaddr* local = (const struct sockaddr*)&addr;
+	const unsigned long packetsBefore = phyTestUdpPacketCount;
+
+	std::cout << "[phy] Reclaiming closed sockets after select timeout... ";
+	// Fill the record list twice, keeping just one trial descriptor open at a time.
+	for (unsigned int round = 0; round < 2; ++round) {
+		for (unsigned long i = phy.count(); i < phy.maxCount(); ++i) {
+			PhySocket* trial = (i & 1) ? phy.udpBind(local) : phy.tcpListen(local);
+			if (! trial) {
+				std::cout << "FAILED (trial bind)." << std::endl;
+				return false;
+			}
+			phy.close(trial, false);
+		}
+		if (phy.count() != phy.maxCount() || phy.udpBind(local)) {
+			std::cout << "FAILED (socket limit not reached)." << std::endl;
+			return false;
+		}
+		phy.poll(1);
+		if (phy.count() != 1 || phyTestUdpPacketCount != packetsBefore) {
+			std::cout << "FAILED (timeout cleanup)." << std::endl;
+			return false;
+		}
+	}
+	std::cout << "OK" << std::endl;
+
+	PhySocket* trial = phy.udpBind(local);
+	if (! trial || ! phy.udpSend(active, (const struct sockaddr*)&destination, payload, ZT_TEST_PHY_UDP_PACKET_SIZE)) {
+		std::cout << "[phy] FAILED (readiness setup)." << std::endl;
+		return false;
+	}
+	phy.close(trial, false);
+#ifdef __UNIX_LIKE__
+	std::cout << "[phy] Reclaiming closed sockets after select error... ";
+	// Force EBADF with a borrowed duplicate: Phy must never close the fd again.
+	const int fd = ::dup(phy.getDescriptor(active));
+	PhySocket* invalid = (fd < 0) ? nullptr : phy.wrapSocket(fd);
+	if (fd < 0 || ::close(fd) != 0 || ! invalid) {
+		std::cout << "FAILED (error setup)." << std::endl;
+		return false;
+	}
+	phy.whack();   // Avoid blocking on the wake pipe if a regression dispatches failed fd_sets.
+	errno = 0;
+	phy.poll(1);
+	if (errno != EBADF || phy.count() != 2 || phyTestUdpPacketCount != packetsBefore) {
+		std::cout << "FAILED (error cleanup or unexpected callback)." << std::endl;
+		return false;
+	}
+	phy.close(invalid, false);
+	std::cout << "OK" << std::endl;
+#endif
+
+	std::cout << "[phy] Preserving UDP readiness and reclaiming closed sockets... ";
+	phy.poll(100);
+	if (phy.count() != 1 || phyTestUdpPacketCount != packetsBefore + 1) {
+		std::cout << "FAILED." << std::endl;
+		return false;
+	}
+	phyTestUdpPacketCount = packetsBefore;
+	std::cout << "OK" << std::endl;
+	return true;
+}
+
 static int testPhy()
 {
 	char udpTestPayload[ZT_TEST_PHY_UDP_PACKET_SIZE];
@@ -1652,6 +1727,12 @@ static int testPhy()
 	testPhyHandlers.phy = &phy;
 	if (! testPhyUdpBuffers(phy, bindaddr))
 		return -1;
+	// The buffer trials left only CLOSED records, with no active socket to wake poll().
+	phy.poll(1);
+	if (phy.count() != 0) {
+		std::cout << "[phy] FAILED (last closed socket retained)." << std::endl;
+		return -1;
+	}
 
 	std::cout << "[phy] Binding ephemeral UDP loopback socket... ";
 	PhySocket* udpListenSock = phy.udpBind((const struct sockaddr*)&bindaddr, udpTestPayload, 262144, 131072);
@@ -1665,6 +1746,8 @@ static int testPhy()
 	if (! testPhyHighFd(phy, udpListenSock))
 		return -1;
 #endif
+	if (! testPhyClosedSocketCleanup(phy, udpListenSock, bindaddr, udpTestPayload))
+		return -1;
 
 	std::cout << "[phy] Binding ephemeral TCP loopback socket... ";
 	PhySocket* tcpListenSock = phy.tcpListen((const struct sockaddr*)&tcpAddr);
@@ -1674,6 +1757,21 @@ static int testPhy()
 		return -1;
 	}
 	std::cout << "OK" << std::endl;
+
+#ifdef __linux__
+	// Larger than any IPv4 UDP payload, even on loopback. Failed attempts
+	// must not be counted as transmitted bytes.
+	std::cout << "[phy] Testing UDP send failure accounting... ";
+	const std::vector<char> oversized(65536);
+	const auto errors = Metrics::udp_send_emsgsize.value();
+	const auto bytes = Metrics::udp_send.value();
+	if (phy.udpSend(udpListenSock, (const struct sockaddr*)&bindaddr, oversized.data(), oversized.size()) ||
+		Metrics::udp_send_emsgsize.value() != errors + 1 || Metrics::udp_send.value() != bytes) {
+		std::cout << "FAILED." << std::endl;
+		return -1;
+	}
+	std::cout << "OK" << std::endl;
+#endif
 
 	unsigned long phyTestUdpPacketsSent = 0;
 	unsigned long phyTestTcpValidConnectionsAttempted = 0;
@@ -1795,6 +1893,17 @@ int main(int argc, char** argv)
 	r |= testIdentity();
 	r |= testCertificate();
 	r |= testPhy();
+#ifdef __LINUX__
+	r |= testDeliveryFlow();
+	const bool workers = testDeliveryWorkers();
+	std::cout << "[delivery] Two-worker affinity, ordering and shutdown: " << (workers ? "OK" : "FAILED") << std::endl;
+	r |= !workers;
+#ifndef ZT_EXTOSDEP
+	const bool netlink = ZeroTier::testLinuxNetLink();
+	std::cout << "[netlink] Multipart dump and ACK handling: " << (netlink ? "OK" : "FAILED") << std::endl;
+	r |= !netlink;
+#endif
+#endif
 	//*/
 
 	if (r)

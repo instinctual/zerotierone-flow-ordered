@@ -46,6 +46,9 @@ class LinuxEthernetTap : public EthernetTap {
 	virtual bool addIps(std::vector<InetAddress> ips);
 	virtual bool removeIp(const InetAddress& ip);
 	virtual std::vector<InetAddress> ips() const;
+	// Like ips() and address mutations, serialized by the service's network lock.
+	const std::vector<InetAddress>& syncManagedIps(const std::vector<InetAddress>& configured);
+	void syncManagedIps();
 	virtual void put(const MAC& from, const MAC& to, unsigned int etherType, const void* data, unsigned int len);
 	virtual std::string deviceName() const;
 	virtual void setFriendlyName(const char* friendlyName);
@@ -57,6 +60,8 @@ class LinuxEthernetTap : public EthernetTap {
 	}
 
   private:
+	bool _refreshIps() const;
+	bool _hasIp(const InetAddress& ip) const;
 	void _readLoop(int fd, unsigned int worker, bool pinning);
 	void _stop();
 	void _close();
@@ -77,6 +82,8 @@ class LinuxEthernetTap : public EthernetTap {
 	std::atomic_bool _writeWarning { false };
 	mutable std::vector<InetAddress> _ifaddrs;
 	mutable uint64_t _lastIfAddrsUpdate;
+	std::vector<InetAddress> _desiredIps;
+	std::vector<InetAddress> _managedIps;
 	std::vector<std::thread> _rxThreads;
 };
 

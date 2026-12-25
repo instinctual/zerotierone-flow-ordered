@@ -14,6 +14,9 @@
 #ifdef __LINUX__
 
 #include <asm/types.h>
+#include <atomic>
+#include <cerrno>
+#include <cstring>
 #include <linux/rtnetlink.h>
 #include <map>
 #include <set>
@@ -28,6 +31,83 @@
 #include "Thread.hpp"
 
 namespace ZeroTier {
+
+namespace LinuxNetLinkDetail {
+
+// Parse exactly one datagram. Return 1 on completion, 0 to keep receiving,
+// or a negative errno. Only the notification socket has no request.
+template <typename Handler> inline int parseMessages(struct nlmsghdr* msg, unsigned int len, const struct sockaddr_nl& peer, const struct nlmsghdr* request, Handler handle)
+{
+	// Multicast notifications can carry the sequence of the originating request.
+	if (peer.nl_family != AF_NETLINK || peer.nl_pid != 0 || (request ? peer.nl_groups != 0 : peer.nl_groups == 0))
+		return 0;
+
+	if (! len)
+		return -EBADMSG;
+	const bool dump = request && (request->nlmsg_type == RTM_GETLINK || request->nlmsg_type == RTM_GETROUTE);
+	bool complete = false;
+	for (; len; msg = NLMSG_NEXT(msg, len)) {
+		if (! NLMSG_OK(msg, len) || NLMSG_ALIGN(msg->nlmsg_len) > len)
+			return -EBADMSG;
+		if (complete || (request && msg->nlmsg_seq != request->nlmsg_seq))
+			continue;
+		if (msg->nlmsg_type == NLMSG_OVERRUN)
+			return -ENOBUFS;
+		if (dump && (msg->nlmsg_flags & NLM_F_DUMP_INTR))
+			return -EINTR;
+		if (msg->nlmsg_type == NLMSG_ERROR) {
+			if (msg->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr)))
+				return -EBADMSG;
+			const struct nlmsgerr* ack = (const struct nlmsgerr*)NLMSG_DATA(msg);
+			if (! request || ack->msg.nlmsg_seq != request->nlmsg_seq || ack->msg.nlmsg_type != request->nlmsg_type || ack->msg.nlmsg_len != request->nlmsg_len)
+				continue;
+			if (ack->error)
+				return (ack->error < 0 && ack->error >= -4095) ? ack->error : -EBADMSG;
+			complete = ! dump;
+			continue;
+		}
+		if (msg->nlmsg_type == NLMSG_DONE && dump) {
+			int status = 0;
+			if (msg->nlmsg_len != NLMSG_HDRLEN) {
+				if (msg->nlmsg_len < NLMSG_LENGTH(sizeof(status)))
+					return -EBADMSG;
+				memcpy(&status, NLMSG_DATA(msg), sizeof(status));
+			}
+			if (status)
+				return (status < 0 && status >= -4095) ? status : -EBADMSG;
+			complete = true;
+			continue;
+		}
+		if (msg->nlmsg_type < NLMSG_MIN_TYPE)
+			continue;
+		if (request && (! dump || msg->nlmsg_type != (request->nlmsg_type == RTM_GETLINK ? RTM_NEWLINK : RTM_NEWROUTE)))
+			continue;
+		switch (msg->nlmsg_type) {
+			case RTM_NEWLINK:
+			case RTM_DELLINK:
+				if (msg->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)))
+					return -EBADMSG;
+				break;
+			case RTM_NEWADDR:
+			case RTM_DELADDR:
+				if (msg->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg)))
+					return -EBADMSG;
+				break;
+			case RTM_NEWROUTE:
+			case RTM_DELROUTE:
+				if (msg->nlmsg_len < NLMSG_LENGTH(sizeof(struct rtmsg)))
+					return -EBADMSG;
+				break;
+			default:
+				continue;
+		}
+		if (! handle(msg))
+			return -EBADMSG;
+	}
+	return ! request || complete;
+}
+
+}	// namespace LinuxNetLinkDetail
 
 /**
  * Interface with Linux's RTNETLINK
@@ -98,36 +178,32 @@ class LinuxNetLink {
 	void addRoute(const InetAddress& target, const InetAddress& via, const InetAddress& src, const char* ifaceName);
 	void delRoute(const InetAddress& target, const InetAddress& via, const InetAddress& src, const char* ifaceName);
 
-	void addAddress(const InetAddress& addr, const char* iface);
-	void removeAddress(const InetAddress& addr, const char* iface);
+	// True only on a successful kernel ACK. On failure errno describes the error.
+	bool addAddress(const InetAddress& addr, const char* iface);
+	bool removeAddress(const InetAddress& addr, const char* iface);
 
 	bool routeIsSet(const InetAddress& target, const InetAddress& via, const InetAddress& src, const char* ifname);
 
 	void threadMain() throw();
 
   private:
-	int _doRecv(int fd);
+	bool _request(struct nlmsghdr& req);
+	bool _doRecv(int fd, const struct nlmsghdr* request);
+	bool _changeAddress(const InetAddress& addr, const char* iface, bool add);
 
-	void _processMessage(struct nlmsghdr* nlp, int nll);
-	void _routeAdded(struct nlmsghdr* nlp);
-	void _routeDeleted(struct nlmsghdr* nlp);
-	void _linkAdded(struct nlmsghdr* nlp);
+	bool _processMessage(struct nlmsghdr* nlp);
+	bool _routeChanged(struct nlmsghdr* nlp);
+	bool _linkAdded(struct nlmsghdr* nlp);
 	void _linkDeleted(struct nlmsghdr* nlp);
-	void _ipAddressAdded(struct nlmsghdr* nlp);
-	void _ipAddressDeleted(struct nlmsghdr* nlp);
+	bool _ipAddressChanged(struct nlmsghdr* nlp);
 
 	void _requestInterfaceList();
-	void _requestIPv4Routes();
-	void _requestIPv6Routes();
-
-	int _indexForInterface(const char* iface);
-
-	void _setSocketTimeout(int fd, int seconds = 1);
+	void _requestRoutes(int family);
 
 	Thread _t;
-	bool _running;
+	std::atomic<bool> _running;
 
-	uint32_t _seq;
+	std::atomic<uint32_t> _seq;
 
 	std::map<InetAddress, std::set<LinuxNetLink::Route> > _routes;
 	Mutex _routes_m;
