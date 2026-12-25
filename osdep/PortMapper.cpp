@@ -26,6 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#ifndef __WINDOWS__
+#include <sys/select.h>
+#endif
 
 // These must be defined to get rid of dynamic export stuff in libminiupnpc and libnatpmp
 #ifdef __WINDOWS__
@@ -56,6 +59,18 @@
 #endif
 
 namespace ZeroTier {
+
+// Only the actual response socket needs to fit the two select() waits.
+// The caller closes the socket on failure.
+static int initSelectableNatPmp(natpmp_t& p)
+{
+	const int result = initnatpmp(&p, 0, 0);
+#ifndef __WINDOWS__
+	if (result == 0 && (p.s < 0 || p.s >= FD_SETSIZE))
+		return NATPMP_ERR_SOCKETERROR;
+#endif
+	return result;
+}
 
 class PortMapperImpl {
   public:
@@ -115,7 +130,7 @@ class PortMapperImpl {
 					memset(&natpmp, 0, sizeof(natpmp));
 					memset(&response, 0, sizeof(response));
 
-					if (initnatpmp(&natpmp, 0, 0) != 0) {
+					if (initSelectableNatPmp(natpmp) != 0) {
 						mode = 1;
 						closenatpmp(&natpmp);
 #ifdef ZT_PORTMAPPER_TRACE
@@ -124,6 +139,11 @@ class PortMapperImpl {
 						break;
 					}
 
+#ifdef __WINDOWS__
+					const int nfds = 0;	  // ignored by Winsock
+#else
+					const int nfds = natpmp.s + 1;
+#endif
 					InetAddress publicAddress;
 					sendpublicaddressrequest(&natpmp);
 					int64_t myTimeout = OSUtils::now() + 5000;
@@ -133,7 +153,7 @@ class PortMapperImpl {
 						FD_ZERO(&fds);
 						FD_SET(natpmp.s, &fds);
 						getnatpmprequesttimeout(&natpmp, &timeout);
-						select(FD_SETSIZE, &fds, NULL, NULL, &timeout);
+						select(nfds, &fds, NULL, NULL, &timeout);
 						r = readnatpmpresponseorretry(&natpmp, &response);
 						if (OSUtils::now() >= myTimeout)
 							break;
@@ -157,7 +177,7 @@ class PortMapperImpl {
 						FD_ZERO(&fds);
 						FD_SET(natpmp.s, &fds);
 						getnatpmprequesttimeout(&natpmp, &timeout);
-						select(FD_SETSIZE, &fds, NULL, NULL, &timeout);
+						select(nfds, &fds, NULL, NULL, &timeout);
 						r = readnatpmpresponseorretry(&natpmp, &response);
 						if (OSUtils::now() >= myTimeout)
 							break;

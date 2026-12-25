@@ -10,10 +10,8 @@
 #define ZT_LINUXETHERNETTAP_HPP
 
 #include "../node/MulticastGroup.hpp"
-#include "BlockingQueue.hpp"
 #include "EthernetTap.hpp"
 
-#include <array>
 #include <atomic>
 #include <mutex>
 #include <stdexcept>
@@ -41,6 +39,7 @@ class LinuxEthernetTap : public EthernetTap {
 
 	virtual ~LinuxEthernetTap();
 
+	virtual void stopReaders();
 	virtual void setEnabled(bool en);
 	virtual bool enabled() const;
 	virtual bool addIp(const InetAddress& ip);
@@ -58,6 +57,10 @@ class LinuxEthernetTap : public EthernetTap {
 	}
 
   private:
+	void _readLoop(int fd, unsigned int worker, bool pinning);
+	void _stop();
+	void _close();
+
 	void (*_handler)(void*, void*, uint64_t, const MAC&, const MAC&, unsigned int, unsigned int, const void*, unsigned int);
 	void* _arg;
 	uint64_t _nwid;
@@ -65,12 +68,13 @@ class LinuxEthernetTap : public EthernetTap {
 	std::string _homePath;
 	std::string _dev;
 	std::vector<MulticastGroup> _multicastGroups;
-	unsigned int _mtu;
-	int _fd;
+	std::atomic<unsigned int> _mtu;
+	std::mutex _mtuLock;
 	std::vector<int> _tapFds;
-	int _shutdownSignalPipe[2];
+	int _shutdownFd;
 	std::atomic_bool _enabled;
 	std::atomic_bool _run;
+	std::atomic_bool _writeWarning { false };
 	mutable std::vector<InetAddress> _ifaddrs;
 	mutable uint64_t _lastIfAddrsUpdate;
 	std::vector<std::thread> _rxThreads;

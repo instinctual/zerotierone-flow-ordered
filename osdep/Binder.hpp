@@ -51,9 +51,10 @@
 #include "Phy.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <map>
+#include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -103,7 +104,7 @@ class Binder {
 	 */
 	template <typename PHY_HANDLER_TYPE> void closeAll(Phy<PHY_HANDLER_TYPE>& phy)
 	{
-		Mutex::Lock _l(_lock);
+		std::unique_lock<std::shared_mutex> lock(_lock);
 		for (unsigned int b = 0, c = _bindingCount; b < c; ++b) {
 			phy.close(_bindings[b].udpSock, false);
 		}
@@ -128,7 +129,6 @@ class Binder {
 	{
 		std::map<InetAddress, std::string> localIfAddrs;
 		PhySocket* udps;
-		Mutex::Lock _l(_lock);
 		bool interfacesEnumerated = true;
 
 		if (explicitBind.empty()) {
@@ -423,12 +423,21 @@ class Binder {
 			}
 		}
 
+		// Enumerate interfaces outside this lock: ifChecker can acquire other
+		// service locks. Publish a complete binding set before resuming sends.
+		std::unique_lock<std::shared_mutex> lock(_lock);
 		const unsigned int oldBindingCount = _bindingCount;
 		_bindingCount = 0;
+#ifdef __LINUX__
+		_UdpBufferGrants grants;
+#endif
 
 		// Save bindings that are still valid, close those that are not
 		for (unsigned int b = 0; b < oldBindingCount; ++b) {
 			if (localIfAddrs.find(_bindings[b].address) != localIfAddrs.end()) {
+#ifdef __LINUX__
+				grants.add(Phy<PHY_HANDLER_TYPE>::getDescriptor(_bindings[b].udpSock));
+#endif
 				if (_bindingCount != b)
 					_bindings[(unsigned int)_bindingCount] = _bindings[b];
 				++_bindingCount;
@@ -442,6 +451,8 @@ class Binder {
 
 		// Create new bindings for those not already bound
 		for (std::map<InetAddress, std::string>::const_iterator ii(localIfAddrs.begin()); ii != localIfAddrs.end(); ++ii) {
+			if (_bindingCount == ZT_BINDER_MAX_BINDINGS)
+				break;
 			unsigned int bi = 0;
 			while (bi != _bindingCount) {
 				if (_bindings[bi].address == ii->first)
@@ -456,29 +467,31 @@ class Binder {
 					ZT_UDP_DESIRED_SNDBUF_SIZE);
 				if (udps) {
 #ifdef __LINUX__
+					const int fd = Phy<PHY_HANDLER_TYPE>::getDescriptor(udps);
+					grants.add(fd);
 					// Bind Linux sockets to their device so routes that we manage do not override physical routes (wish all platforms had this!)
 					if (ii->second.length() > 0) {
 						char tmp[256];
 						Utils::scopy(tmp, sizeof(tmp), ii->second.c_str());
-						int fd = (int)Phy<PHY_HANDLER_TYPE>::getDescriptor(udps);
 						if (fd >= 0) {
 							setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, tmp, strlen(tmp));
 						}
 					}
 #endif	 // __LINUX__
-					if (_bindingCount < ZT_BINDER_MAX_BINDINGS) {
-						_bindings[_bindingCount].udpSock = udps;
-						_bindings[_bindingCount].address = ii->first;
-						memset(_bindings[_bindingCount].ifname, 0x0, sizeof(_bindings[_bindingCount].ifname));
-						memcpy(_bindings[_bindingCount].ifname, (char*)ii->second.c_str(), (int)ii->second.length());
-						++_bindingCount;
-					}
-				}
-				else {
-					phy.close(udps, false);
+					auto& binding = _bindings[_bindingCount++];
+					binding.udpSock = udps;
+					binding.address = ii->first;
+					Utils::scopy(binding.ifname, sizeof(binding.ifname), ii->second.c_str());
 				}
 			}
 		}
+#ifdef __LINUX__
+		const bool incomplete = _bindingCount < localIfAddrs.size();
+		if (incomplete && ! _incomplete)
+			fprintf(stderr, "WARNING: bound %u of %zu physical UDP endpoints; check ports and descriptor limits\n", _bindingCount, localIfAddrs.size());
+		_incomplete = incomplete;
+		_reportUdpBuffers(grants);
+#endif
 	}
 
 	/**
@@ -487,28 +500,45 @@ class Binder {
 	inline std::vector<InetAddress> allBoundLocalInterfaceAddresses() const
 	{
 		std::vector<InetAddress> aa;
-		Mutex::Lock _l(_lock);
+		std::shared_lock<std::shared_mutex> lock(_lock);
 		for (unsigned int b = 0, c = _bindingCount; b < c; ++b)
 			aa.push_back(_bindings[b].address);
 		return aa;
 	}
 
-	/**
-	 * Send from all bound UDP sockets
-	 */
-	template <typename PHY_HANDLER_TYPE> inline bool udpSendAll(Phy<PHY_HANDLER_TYPE>& phy, const struct sockaddr_storage* addr, const void* data, unsigned int len, unsigned int ttl)
+	// Keep validation, send and optional TTL restore within the same binding
+	// lifetime. Only TTL changes need to exclude other senders.
+	template <typename PHY_HANDLER_TYPE> bool udpSend(Phy<PHY_HANDLER_TYPE>& phy, PhySocket* preferred, const struct sockaddr_storage* addr, const void* data, unsigned int len, unsigned int ttl)
 	{
-		bool r = false;
-		Mutex::Lock _l(_lock);
-		for (unsigned int b = 0, c = _bindingCount; b < c; ++b) {
+		const auto send = [&](PhySocket* socket) {
 			if (ttl)
-				phy.setIp4UdpTtl(_bindings[b].udpSock, ttl);
-			if (phy.udpSend(_bindings[b].udpSock, (const struct sockaddr*)addr, data, len))
-				r = true;
+				phy.setIp4UdpTtl(socket, ttl);
+			const bool sent = phy.udpSend(socket, reinterpret_cast<const struct sockaddr*>(addr), data, len);
 			if (ttl)
-				phy.setIp4UdpTtl(_bindings[b].udpSock, 255);
+				phy.setIp4UdpTtl(socket, 255);
+			return sent;
+		};
+
+		std::unique_lock<std::shared_mutex> exclusive(_lock, std::defer_lock);
+		std::shared_lock<std::shared_mutex> shared(_lock, std::defer_lock);
+		if (ttl && addr->ss_family == AF_INET) {
+			exclusive.lock();
 		}
-		return r;
+		else {
+			ttl = 0;
+			shared.lock();
+		}
+		if (preferred) {
+			for (unsigned int b = 0; b < _bindingCount; ++b) {
+				if (_bindings[b].udpSock == preferred)
+					return send(preferred);
+			}
+		}
+
+		bool sent = false;
+		for (unsigned int b = 0; b < _bindingCount; ++b)
+			sent |= send(_bindings[b].udpSock);
+		return sent;
 	}
 
 	/**
@@ -517,7 +547,7 @@ class Binder {
 	 */
 	inline bool isBoundLocalInterfaceAddress(const InetAddress& addr) const
 	{
-		Mutex::Lock _l(_lock);
+		std::shared_lock<std::shared_mutex> lock(_lock);
 		for (unsigned int b = 0; b < _bindingCount; ++b) {
 			if (_bindings[b].address == addr)
 				return true;
@@ -525,20 +555,6 @@ class Binder {
 		return false;
 	}
 
-	/**
-	 * Quickly check that a UDP socket is valid
-	 *
-	 * @param udpSock UDP socket to check
-	 * @return True if socket is currently bound/allocated
-	 */
-	inline bool isUdpSocketValid(PhySocket* const udpSock)
-	{
-		for (unsigned int b = 0, c = _bindingCount; b < c; ++b) {
-			if (_bindings[b].udpSock == udpSock)
-				return (b < _bindingCount);	  // double check atomic which may have changed
-		}
-		return false;
-	}
 
 	/**
 	 * @param s Socket object
@@ -547,7 +563,7 @@ class Binder {
 	 */
 	void getIfName(PhySocket* s, char* nameBuf, int buflen) const
 	{
-		Mutex::Lock _l(_lock);
+		std::shared_lock<std::shared_mutex> lock(_lock);
 		for (unsigned int b = 0, c = _bindingCount; b < c; ++b) {
 			if (_bindings[b].udpSock == s) {
 				memcpy(nameBuf, _bindings[b].ifname, buflen);
@@ -558,8 +574,78 @@ class Binder {
 
   private:
 	_Binding _bindings[ZT_BINDER_MAX_BINDINGS];
-	std::atomic<unsigned int> _bindingCount;
-	Mutex _lock;
+	unsigned int _bindingCount;
+	mutable std::shared_mutex _lock;
+
+#ifdef __LINUX__
+	struct _UdpBufferGrant {
+		int minimum = -1;
+		unsigned int failures = 0;
+
+		void add(int fd, int option)
+		{
+			int actual = -1;
+			socklen_t len = sizeof(actual);
+			if (getsockopt(fd, SOL_SOCKET, option, &actual, &len) != 0 || len != sizeof(actual) || actual < 0)
+				++failures;
+			else if (minimum < 0 || actual < minimum)
+				minimum = actual;
+		}
+
+		// Linux reports twice the requested size to account for kernel overhead.
+		bool capped(int requested) const
+		{
+			return minimum >= 0 && minimum < 2 * requested;
+		}
+
+		bool newWarning(const _UdpBufferGrant& previous, int requested) const
+		{
+			return (failures && ! previous.failures) || (capped(requested) && ! previous.capped(requested));
+		}
+
+		std::string describe(int requested) const
+		{
+			std::string result = minimum < 0 ? "unknown" : std::to_string(minimum);
+			if (capped(requested))
+				result += " (WARNING: capped below Linux target " + std::to_string(2 * requested) + ")";
+			if (failures)
+				result += " (WARNING: getsockopt failed, count=" + std::to_string(failures) + ")";
+			return result;
+		}
+	};
+
+	struct _UdpBufferGrants {
+		unsigned int sockets = 0;
+		_UdpBufferGrant rcv, snd;
+
+		void add(int fd)
+		{
+			++sockets;
+			rcv.add(fd, SO_RCVBUF);
+			snd.add(fd, SO_SNDBUF);
+		}
+	};
+
+	_UdpBufferGrants _lastUdpBuffers;
+	bool _incomplete = false;
+
+	// Log the first nonempty refresh, then only newly observed problems. Include
+	// retained sockets so a healthy new bind cannot mask an existing cap.
+	void _reportUdpBuffers(const _UdpBufferGrants& grants)
+	{
+		if (! grants.sockets)
+			return;
+		if (! _lastUdpBuffers.sockets ||
+			grants.rcv.newWarning(_lastUdpBuffers.rcv, ZT_UDP_DESIRED_RCVBUF_SIZE) ||
+			grants.snd.newWarning(_lastUdpBuffers.snd, ZT_UDP_DESIRED_SNDBUF_SIZE)) {
+			const std::string rcv = grants.rcv.describe(ZT_UDP_DESIRED_RCVBUF_SIZE);
+			const std::string snd = grants.snd.describe(ZT_UDP_DESIRED_SNDBUF_SIZE);
+			fprintf(stderr, "physical UDP buffers (sockets=%u, minimum bytes): SO_RCVBUF requested=%d actual=%s; SO_SNDBUF requested=%d actual=%s" ZT_EOL_S,
+				grants.sockets, ZT_UDP_DESIRED_RCVBUF_SIZE, rcv.c_str(), ZT_UDP_DESIRED_SNDBUF_SIZE, snd.c_str());
+		}
+		_lastUdpBuffers = grants;
+	}
+#endif
 };
 
 }	// namespace ZeroTier

@@ -119,6 +119,12 @@ int connecthostport(const char * host, unsigned short port,
 		socklen_t len;
 		fd_set wset;
 		int err;
+#ifndef _WIN32
+		if(s >= FD_SETSIZE) {
+			errno = EINVAL;
+			break;
+		}
+#endif
 		FD_ZERO(&wset);
 		FD_SET(s, &wset);
 		if((n = select(s + 1, NULL, &wset, NULL, NULL)) == -1 && errno == EINTR)
@@ -216,6 +222,12 @@ int connecthostport(const char * host, unsigned short port,
 			socklen_t len;
 			fd_set wset;
 			int err;
+#ifndef _WIN32
+			if(s >= FD_SETSIZE) {
+				errno = EINVAL;
+				break;
+			}
+#endif
 			FD_ZERO(&wset);
 			FD_SET(s, &wset);
 			if((n = select(s + 1, NULL, &wset, NULL, NULL)) == -1 && errno == EINTR)

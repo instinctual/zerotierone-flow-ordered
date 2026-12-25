@@ -6,7 +6,7 @@
  * https://www.zerotier.com/
  */
 
-#ifdef __GNUC__
+#if defined(__GNUC__) && ! defined(__clang__)
 #pragma GCC diagnostic ignored "-Wrestrict"
 #endif
 
@@ -23,7 +23,6 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
-#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -33,18 +32,17 @@
 #include <linux/if_tun.h>
 #include <net/if_arp.h>
 #include <netinet/in.h>
-#include <signal.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
-#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/utsname.h>
-#include <sys/wait.h>
+#include <system_error>
 #include <unistd.h>
 #include <utility>
 
@@ -59,36 +57,50 @@ static const ZeroTier::MulticastGroup _blindWildcardMulticastGroup(ZeroTier::MAC
 
 namespace ZeroTier {
 
-// determine if we're running a really old linux kernel.
-// Kernels in the 2.6.x series don't behave the same when bringing up
-// the tap devices.
-//
-// Returns true if the kernel major version is < 3
-bool isOldLinuxKernel()
+namespace {
+
+int openTap(struct ifreq& ifr)
 {
-	struct utsname buffer;
-	char* p;
-	long ver[16];
-	int i = 0;
-	if (uname(&buffer) != 0) {
-		perror("uname");
-		exit(EXIT_FAILURE);
+	const int flags = O_RDWR | O_NONBLOCK | O_CLOEXEC;
+	int fd = ::open("/dev/net/tun", flags);
+	if (fd < 0)
+		fd = ::open("/dev/tun", flags);
+	if (fd < 0)
+		throw std::system_error(errno, std::generic_category(), "open TUN/TAP");
+	if (::ioctl(fd, TUNSETIFF, &ifr) < 0) {
+		const int error = errno;
+		::close(fd);
+		throw std::system_error(error, std::generic_category(), "TUNSETIFF");
 	}
-
-	p = buffer.release;
-
-	while (*p) {
-		if (isdigit(*p)) {
-			ver[i] = strtol(p, &p, 10);
-			i++;
-		}
-		else {
-			p++;
-		}
-	}
-
-	return ver[0] < 3;
+	return fd;
 }
+
+// One short-lived control socket for the ioctls. Never reuse a flags result
+// after writing the MAC or MTU: these fields overlap in the ifreq union.
+struct TapControl {
+	explicit TapControl(const std::string& name) : fd(::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0))
+	{
+		if (fd < 0)
+			throw std::system_error(errno, std::generic_category(), "open TAP control socket");
+		Utils::scopy(req.ifr_name, sizeof(req.ifr_name), name.c_str());
+	}
+
+	~TapControl()
+	{
+		::close(fd);
+	}
+
+	void apply(unsigned long cmd, const char* operation)
+	{
+		if (::ioctl(fd, cmd, &req) < 0)
+			throw std::system_error(errno, std::generic_category(), operation);
+	}
+
+	const int fd;
+	struct ifreq req = {};
+};
+
+}	// anonymous namespace
 
 static const char _base32_chars[32] = { 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '2', '3', '4', '5', '6', '7' };
 static void _base32_5_to_8(const uint8_t* in, char* out)
@@ -120,8 +132,8 @@ LinuxEthernetTap::LinuxEthernetTap(
 	, _mac(mac)
 	, _homePath(homePath)
 	, _mtu(mtu)
-	, _fd(-1)
-	, _enabled(true)
+	, _shutdownFd(-1)
+	, _enabled(false)
 	, _run(true)
 	, _lastIfAddrsUpdate(0)
 {
@@ -136,13 +148,6 @@ LinuxEthernetTap::LinuxEthernetTap(
 	(void)LinuxNetLink::getInstance();
 
 	OSUtils::ztsnprintf(nwids, sizeof(nwids), "%.16llx", static_cast<unsigned long long>(nwid));
-
-	_fd = ::open("/dev/net/tun", O_RDWR);
-	if (_fd < 0) {
-		_fd = ::open("/dev/tun", O_RDWR);
-		if (_fd < 0)
-			throw std::runtime_error(std::string("could not open TUN/TAP device: ") + strerror(errno));
-	}
 
 	struct ifreq ifr;
 	memset(&ifr, 0, sizeof(ifr));
@@ -206,210 +211,179 @@ LinuxEthernetTap::LinuxEthernetTap(
 #endif
 	}
 
-	const short tapFlags = IFF_TAP | IFF_NO_PI | ((concurrency > 1) ? IFF_MULTI_QUEUE : 0);
-	ifr.ifr_flags = tapFlags;
-	if (ioctl(_fd, TUNSETIFF, (void*)&ifr) < 0) {
-		::close(_fd);
-		throw std::runtime_error("unable to configure TUN/TAP device for TAP operation");
-	}
+	if (! concurrency)
+		throw std::invalid_argument("Linux TAP requires a reader");
 
-	::ioctl(_fd, TUNSETPERSIST, 0);	  // valgrind may generate a false alarm here
-	_dev = ifr.ifr_name;
-	_tapFds.push_back(_fd);
+	const bool multi = concurrency > 1;
+	const short tapFlags = IFF_TAP | IFF_NO_PI | (multi ? IFF_MULTI_QUEUE : 0);
+	// Reserve before opening anything: recording a new descriptor or a running
+	// thread must not throw partway through ownership transfer.
+	_tapFds.reserve(static_cast<size_t>(concurrency) + (multi ? 1 : 0));
+	_rxThreads.reserve(concurrency);
+	try {
+		ifr.ifr_flags = tapFlags | IFF_TUN_EXCL;
+		_tapFds.push_back(openTap(ifr));
+		_dev = ifr.ifr_name;
 
-	// A shared TAP descriptor lets multiple readers dequeue packets from one
-	// FIFO, which can reorder a single high-rate flow. With Linux multiqueue,
-	// the kernel hashes each flow to a stable queue and every worker owns one
-	// descriptor. This preserves per-flow ordering while retaining parallelism.
-	for (unsigned int i = 1; i < concurrency; ++i) {
-		int queueFd = ::open("/dev/net/tun", O_RDWR);
-		if (queueFd < 0)
-			queueFd = ::open("/dev/tun", O_RDWR);
+		if (multi) {
+			for (unsigned int i = 0; i < concurrency; ++i) {
+				struct ifreq reader = {};
+				Utils::scopy(reader.ifr_name, sizeof(reader.ifr_name), _dev.c_str());
+				reader.ifr_flags = tapFlags;
+				_tapFds.push_back(openTap(reader));
+			}
 
-		struct ifreq queueIfr;
-		memset(&queueIfr, 0, sizeof(queueIfr));
-		Utils::scopy(queueIfr.ifr_name, sizeof(queueIfr.ifr_name), _dev.c_str());
-		queueIfr.ifr_flags = tapFlags;
-		if ((queueFd < 0) || (ioctl(queueFd, TUNSETIFF, (void*)&queueIfr) < 0)) {
-			const int savedErrno = errno;
-			if (queueFd >= 0)
-				::close(queueFd);
-			for (int fd : _tapFds)
-				::close(fd);
-			_tapFds.clear();
-			_fd = -1;
-			throw std::runtime_error(std::string("unable to attach Linux multiqueue TAP descriptor: ") + strerror(savedErrno));
+			// tun_get_user learns a reverse flow's queue from writes to an
+			// attached fd. Detach the original fd from receive scheduling:
+			// non-NAPI writes still inject frames, without overriding Linux's
+			// symmetric queue hash. Only the worker fds are active queues.
+			struct ifreq writer = {};
+			writer.ifr_flags = IFF_DETACH_QUEUE;
+			if (::ioctl(_tapFds.front(), TUNSETQUEUE, &writer) < 0)
+				throw std::system_error(errno, std::generic_category(), "detach TAP injector");
 		}
 
-		::ioctl(queueFd, TUNSETPERSIST, 0);
-		_tapFds.push_back(queueFd);
+		_shutdownFd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+		if (_shutdownFd < 0)
+			throw std::system_error(errno, std::generic_category(), "create TAP shutdown event");
+
+		TapControl control(_dev);
+		// udev's add event can apply a persistent MAC *after* our first
+		// SIOCSIFHWADDR. Wait for its per-link record before assigning the
+		// overlay MAC. No udev dependency in containers or on other systems.
+		if (::access("/run/udev/control", F_OK) == 0) {
+			control.apply(SIOCGIFINDEX, "read TAP index");
+			const std::string record = "/run/udev/data/n" + std::to_string(control.req.ifr_ifindex);
+			for (unsigned int i = 0; i < 100 && ::access(record.c_str(), F_OK) != 0; ++i)
+				usleep(10000);
+		}
+		control.req.ifr_hwaddr.sa_family = ARPHRD_ETHER;
+		_mac.copyTo(control.req.ifr_hwaddr.sa_data, 6);
+		control.apply(SIOCSIFHWADDR, "set TAP MAC");
+		control.req.ifr_mtu = static_cast<int>(mtu);
+		control.apply(SIOCSIFMTU, "set TAP MTU");
+		control.apply(SIOCGIFFLAGS, "read TAP flags");
+		control.req.ifr_flags |= IFF_UP | IFF_MULTICAST;
+		control.apply(SIOCSIFFLAGS, "bring TAP up");
+		// Some drivers reset link properties on IFF_UP. Preserve the old
+		// post-up fixup without unconditionally changing a live MAC.
+		control.apply(SIOCGIFHWADDR, "read TAP MAC");
+		if (MAC(control.req.ifr_hwaddr.sa_data, 6) != _mac) {
+			control.req.ifr_hwaddr.sa_family = ARPHRD_ETHER;
+			_mac.copyTo(control.req.ifr_hwaddr.sa_data, 6);
+			control.apply(SIOCSIFHWADDR, "restore TAP MAC");
+		}
+		control.apply(SIOCGIFMTU, "read TAP MTU");
+		if (control.req.ifr_mtu != static_cast<int>(mtu)) {
+			control.req.ifr_mtu = static_cast<int>(mtu);
+			control.apply(SIOCSIFMTU, "restore TAP MTU");
+		}
+
+		for (unsigned int i = 0; i < concurrency; ++i)
+			_rxThreads.emplace_back(&LinuxEthernetTap::_readLoop, this, _tapFds[i + (multi ? 1 : 0)], i, pinning);
+		_enabled = true;
+		if (multi)
+			fprintf(stderr, "Configured %u Linux TAP queues for %s (separate injector)\n", concurrency, _dev.c_str());
+	}
+	catch (...) {
+		_close();
+		throw;
+	}
+}
+
+void LinuxEthernetTap::_readLoop(int fd, unsigned int worker, bool pinning)
+{
+	if (pinning) {
+		cpu_set_t mask;
+		CPU_ZERO(&mask);
+		if (worker < CPU_SETSIZE)
+			CPU_SET(worker, &mask);
+		const int error = worker < CPU_SETSIZE ? pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask) : EINVAL;
+		if (error)
+			fprintf(stderr, "WARNING: cannot pin %s TAP worker %u: %s; continuing unpinned\n", _dev.c_str(), worker, strerror(error));
 	}
 
-	for (int fd : _tapFds) {
-		::fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC);
-		::fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-	}
-	if (_tapFds.size() > 1)
-		fprintf(stderr, "Configured %zu Linux TAP queues for %s\n", _tapFds.size(), _dev.c_str());
+	struct pollfd fds[] = { { _shutdownFd, POLLIN, 0 }, { fd, POLLIN, 0 } };
+	alignas(uint16_t) uint8_t frame[ZT_TAP_BUF_SIZE];
+	bool warned = false;
+	while (_run) {
+		if (::poll(fds, 2, -1) < 0) {
+			if (errno == EINTR)
+				continue;
+			fprintf(stderr, "ERROR: %s TAP poll failed: %s\n", _dev.c_str(), strerror(errno));
+			break;
+		}
+		if (fds[0].revents || ! _run)
+			return;
+		if (fds[1].revents & (POLLERR | POLLNVAL | POLLHUP)) {
+			fprintf(stderr, "ERROR: %s TAP worker %u lost its queue (events %#x)\n", _dev.c_str(), worker, fds[1].revents);
+			break;
+		}
 
-	if (::pipe(_shutdownSignalPipe) != 0) {
-		const int savedErrno = errno;
-		for (int fd : _tapFds)
-			::close(fd);
-		_tapFds.clear();
-		_fd = -1;
-		throw std::runtime_error(std::string("unable to create TAP shutdown pipe: ") + strerror(savedErrno));
-	}
-
-	for (unsigned int i = 0; i < concurrency; ++i) {
-		_rxThreads.push_back(std::thread([this, i, concurrency, pinning] {
-			const int tapFd = _tapFds[i];
-			if (pinning) {
-				int pinCore = i % concurrency;
-				fprintf(stderr, "Pinning tap thread %d to core %d\n", i, pinCore);
-				pthread_t self = pthread_self();
-				cpu_set_t cpuset;
-				CPU_ZERO(&cpuset);
-				CPU_SET(pinCore, &cpuset);
-				int rc = pthread_setaffinity_np(self, sizeof(cpu_set_t), &cpuset);
-				if (rc != 0) {
-					fprintf(stderr, "Failed to pin tap thread %d to core %d: %s\n", i, pinCore, strerror(errno));
-					exit(1);
-				}
-			}
-
-			uint8_t b[ZT_TAP_BUF_SIZE];
-			fd_set readfds, nullfds;
-			int n, nfds, r;
-			if (i == 0) {
-				struct ifreq ifr;
-				memset(&ifr, 0, sizeof(ifr));
-				strcpy(ifr.ifr_name, _dev.c_str());
-
-				const int sock = socket(AF_INET, SOCK_DGRAM, 0);
-				if (sock <= 0)
-					return;
-
-				if (ioctl(sock, SIOCGIFFLAGS, (void*)&ifr) < 0) {
-					::close(sock);
-					printf("WARNING: ioctl() failed setting up Linux tap device (bring interface up)\n");
-					return;
-				}
-
-				ifr.ifr_ifru.ifru_hwaddr.sa_family = ARPHRD_ETHER;
-				_mac.copyTo(ifr.ifr_ifru.ifru_hwaddr.sa_data, 6);
-				if (ioctl(sock, SIOCSIFHWADDR, (void*)&ifr) < 0) {
-					::close(sock);
-					printf("WARNING: ioctl() failed setting up Linux tap device (set MAC)\n");
-					return;
-				}
-
-				usleep(100000);
-
-				if (isOldLinuxKernel()) {
-					ifr.ifr_ifru.ifru_mtu = (int)_mtu;
-					if (ioctl(sock, SIOCSIFMTU, (void*)&ifr) < 0) {
-						::close(sock);
-						printf("WARNING: ioctl() failed setting up Linux tap device (set MTU)\n");
-						return;
-					}
-
-					usleep(100000);
-				}
-
-				ifr.ifr_flags |= IFF_MULTICAST;
-				ifr.ifr_flags |= IFF_UP;
-				if (ioctl(sock, SIOCSIFFLAGS, (void*)&ifr) < 0) {
-					::close(sock);
-					printf("WARNING: ioctl() failed setting up Linux tap device (bring interface up)\n");
-					return;
-				}
-
-				usleep(100000);
-
-				if (! isOldLinuxKernel()) {
-					ifr.ifr_ifru.ifru_hwaddr.sa_family = ARPHRD_ETHER;
-					_mac.copyTo(ifr.ifr_ifru.ifru_hwaddr.sa_data, 6);
-					if (ioctl(sock, SIOCSIFHWADDR, (void*)&ifr) < 0) {
-						::close(sock);
-						printf("WARNING: ioctl() failed setting up Linux tap device (set MAC)\n");
-						return;
-					}
-
-					ifr.ifr_ifru.ifru_mtu = (int)_mtu;
-					if (ioctl(sock, SIOCSIFMTU, (void*)&ifr) < 0) {
-						::close(sock);
-						printf("WARNING: ioctl() failed setting up Linux tap device (set MTU)\n");
-						return;
-					}
-				}
-
-				::close(sock);
-			}
-
-			if (! _run) {
+		// TAP returns one Ethernet frame per read. Check for shutdown on
+		// every iteration, including when a producer never lets us drain.
+		while (_run) {
+			const ssize_t n = ::read(fd, frame, sizeof(frame));
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+				break;
+			if (n <= 0) {
+				fprintf(stderr, "ERROR: %s TAP read failed: %s\n", _dev.c_str(), n ? strerror(errno) : "EOF");
+				_stop();
 				return;
 			}
-
-			FD_ZERO(&readfds);
-			FD_ZERO(&nullfds);
-			nfds = (int)std::max(_shutdownSignalPipe[0], tapFd) + 1;
-
-			r = 0;
-			for (;;) {
-				FD_SET(_shutdownSignalPipe[0], &readfds);
-				FD_SET(tapFd, &readfds);
-				select(nfds, &readfds, &nullfds, &nullfds, (struct timeval*)0);
-
-				if (FD_ISSET(_shutdownSignalPipe[0], &readfds)) {
-					break;
-				}
-				if (FD_ISSET(tapFd, &readfds)) {
-					for (;;) {
-						// read until there are no more packets, then return to outer select() loop
-						n = (int)::read(tapFd, b + r, ZT_TAP_BUF_SIZE - r);
-						if (n > 0) {
-							// Some tap drivers like to send the ethernet frame and the
-							// payload in two chunks, so handle that by accumulating
-							// data until we have at least a frame.
-							r += n;
-							if (r > 14) {
-								if (r > ((int)_mtu + 14))	// sanity check for weird TAP behavior on some platforms
-									r = _mtu + 14;
-
-								if (_enabled) {
-									MAC to(b, 6), from(b + 6, 6);
-									unsigned int etherType = Utils::ntoh(((const uint16_t*)b)[6]);
-									_handler(_arg, nullptr, _nwid, from, to, etherType, 0, (const void*)(b + 14), (unsigned int)(r - 14));
-								}
-
-								r = 0;
-							}
-						}
-						else {
-							r = 0;
-							break;
-						}
-					}
+			if (! _enabled || n <= 14 || static_cast<unsigned int>(n - 14) > _mtu.load())
+				continue;
+			const MAC to(frame, 6), from(frame + 6, 6);
+			const unsigned int etherType = (static_cast<unsigned int>(frame[12]) << 8) | frame[13];
+			try {
+				_handler(_arg, nullptr, _nwid, from, to, etherType, 0, frame + 14, static_cast<unsigned int>(n - 14));
+			}
+			catch (...) {
+				// A rejected frame must not terminate the only reader for a queue.
+				if (! warned) {
+					fprintf(stderr, "WARNING: %s TAP worker %u dropped a frame after a handler exception\n", _dev.c_str(), worker);
+					warned = true;
 				}
 			}
-		}));
+		}
 	}
+	_stop();
+}
+
+void LinuxEthernetTap::_stop()
+{
+	if (_run.exchange(false) && _shutdownFd >= 0) {
+		// No reader consumes the event: it wakes all workers, including any
+		// still starting when thread creation failed.
+		const uint64_t wake = 1;
+		while (::write(_shutdownFd, &wake, sizeof(wake)) < 0 && errno == EINTR) {
+		}
+	}
+}
+
+void LinuxEthernetTap::stopReaders()
+{
+	_stop();
+	for (auto& worker : _rxThreads) {
+		if (worker.joinable())
+			worker.join();
+	}
+}
+
+void LinuxEthernetTap::_close()
+{
+	stopReaders();
+	for (int fd : _tapFds)
+		::close(fd);
+	if (_shutdownFd >= 0)
+		::close(_shutdownFd);
 }
 
 LinuxEthernetTap::~LinuxEthernetTap()
 {
-	_run = false;
-	(void)::write(_shutdownSignalPipe[1], "\0", 1);
-	for (std::thread& t : _rxThreads) {
-		t.join();
-	}
-	for (int fd : _tapFds)
-		::close(fd);
-	_tapFds.clear();
-	_fd = -1;
-	::close(_shutdownSignalPipe[0]);
-	::close(_shutdownSignalPipe[1]);
+	_close();
 }
 
 void LinuxEthernetTap::setEnabled(bool en)
@@ -419,7 +393,7 @@ void LinuxEthernetTap::setEnabled(bool en)
 
 bool LinuxEthernetTap::enabled() const
 {
-	return _enabled;
+	return _enabled && _run;
 }
 
 static bool ___removeIp(const std::string& _dev, const InetAddress& ip)
@@ -548,13 +522,24 @@ std::vector<InetAddress> LinuxEthernetTap::ips() const
 void LinuxEthernetTap::put(const MAC& from, const MAC& to, unsigned int etherType, const void* data, unsigned int len)
 {
 	char putBuf[ZT_MAX_MTU + 64];
-	if ((_fd > 0) && (len <= _mtu) && (_enabled)) {
+	if (enabled() && len <= _mtu.load() && len <= ZT_MAX_MTU) {
 		to.copyTo(putBuf, 6);
 		from.copyTo(putBuf + 6, 6);
-		*((uint16_t*)(putBuf + 12)) = htons((uint16_t)etherType);
+		putBuf[12] = static_cast<char>(etherType >> 8);
+		putBuf[13] = static_cast<char>(etherType);
 		memcpy(putBuf + 14, data, len);
 		len += 14;
-		(void)::write(_fd, putBuf, len);
+		ssize_t written;
+		do {
+			written = ::write(_tapFds.front(), putBuf, len);
+		} while (written < 0 && errno == EINTR && _run);
+		if (written != static_cast<ssize_t>(len) && _run) {
+			const int error = written < 0 ? errno : EIO;
+			if (! _writeWarning.exchange(true))
+				fprintf(stderr, "WARNING: %s TAP injection failed: %s\n", _dev.c_str(), strerror(error));
+			if (error == EBADFD || error == ENODEV || error == EBADF)
+				_stop();
+		}
 	}
 }
 
@@ -573,8 +558,8 @@ void LinuxEthernetTap::scanMulticastGroups(std::vector<MulticastGroup>& added, s
 	unsigned char mac[6];
 	std::vector<MulticastGroup> newGroups;
 
-	int fd = ::open("/proc/net/dev_mcast", O_RDONLY);
-	if (fd > 0) {
+	int fd = ::open("/proc/net/dev_mcast", O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
 		char buf[131072];
 		int n = (int)::read(fd, buf, sizeof(buf));
 		if ((n > 0) && (n < (int)sizeof(buf))) {
@@ -618,20 +603,13 @@ void LinuxEthernetTap::scanMulticastGroups(std::vector<MulticastGroup>& added, s
 
 void LinuxEthernetTap::setMtu(unsigned int mtu)
 {
-	if (_mtu != mtu) {
-		_mtu = mtu;
-		int sock = socket(AF_INET, SOCK_DGRAM, 0);
-		if (sock > 0) {
-			struct ifreq ifr;
-			memset(&ifr, 0, sizeof(ifr));
-			strcpy(ifr.ifr_name, _dev.c_str());
-			ifr.ifr_ifru.ifru_mtu = (int)mtu;
-			if (ioctl(sock, SIOCSIFMTU, (void*)&ifr) < 0) {
-				printf("WARNING: ioctl() failed updating existing Linux tap device (set MTU)\n");
-			}
-			close(sock);
-		}
-	}
+	std::lock_guard<std::mutex> lock(_mtuLock);
+	if (_mtu.load() == mtu)
+		return;
+	TapControl control(_dev);
+	control.req.ifr_mtu = static_cast<int>(mtu);
+	control.apply(SIOCSIFMTU, "update TAP MTU");
+	_mtu = mtu;
 }
 
 }	// namespace ZeroTier

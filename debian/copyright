@@ -3,16 +3,16 @@ Upstream-Name: zerotier-one
 Source: https://github.com/zerotier/ZeroTierOne
 
 Files: *
-Copyright: 2011-2016 ZeroTier, Inc.
-License: ZeroTier BSL 1.1
+Copyright: ZeroTier, Inc.
+License: MPL-2.0
+ See the accompanying LICENSE-MPL.txt.
 
-License: ZeroTier BSL 1.1
- Copyright (c)2019 ZeroTier, Inc.
+Files: nonfree/*
+Copyright: 2025 ZeroTier, Inc.
+License: ZeroTier-Source-Available
+ See the accompanying LICENSE.md for the controller terms.
 
- Use of this software is governed by the Business Source License included
- in the LICENSE.TXT file in the project's root directory.
-
- Change Date: 2026-01-01
-
- On the date above, in accordance with the Business Source License, use
- of this software will be governed by version 2.0 of the Apache License.
+Files: ext/*
+Copyright: Various
+License: Various
+ Bundled third-party sources retain their original licenses; see LICENSE.txt.

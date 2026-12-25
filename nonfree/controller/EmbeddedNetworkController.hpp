@@ -13,6 +13,7 @@
 #include "DBMirrorSet.hpp"
 
 #include <cpp-httplib/httplib.h>
+#include <atomic>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <stdint.h>
@@ -130,7 +131,7 @@ class EmbeddedNetworkController
 	RedisConfig* _rc;
 	std::string _ssoRedirectURL;
 
-	bool _ssoExpiryRunning;
+	std::atomic_bool _running;
 	std::thread _ssoExpiry;
 
 #ifdef CENTRAL_CONTROLLER_REQUEST_BENCHMARK

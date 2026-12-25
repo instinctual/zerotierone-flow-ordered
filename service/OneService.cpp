@@ -7,8 +7,13 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <stdexcept>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,7 +39,6 @@
 #include "../node/Utils.hpp"
 #include "../node/World.hpp"
 #include "../osdep/Binder.hpp"
-#include "../osdep/BlockingQueue.hpp"
 #include "../osdep/ManagedRoute.hpp"
 #include "../osdep/OSUtils.hpp"
 #include "../osdep/Phy.hpp"
@@ -416,6 +420,12 @@ class NetworkState {
 		return _config;
 	}
 
+	void markPortError()
+	{
+		_config.status = ZT_NETWORK_STATUS_PORT_ERROR;
+		_config.portError = -999;
+	}
+
 	void setConfig(const ZT_VirtualNetworkConfig* nwc)
 	{
 		memcpy(&_config, nwc, sizeof(ZT_VirtualNetworkConfig));
@@ -600,7 +610,14 @@ static void _networkToJson(nlohmann::json& nj, NetworkState& ns)
 	nj["broadcastEnabled"] = (bool)(ns.config().broadcastEnabled != 0);
 	nj["portError"] = ns.config().portError;
 	nj["netconfRevision"] = ns.config().netconfRevision;
-	nj["portDeviceName"] = ns.tap()->deviceName();
+	const auto tap = ns.tap();
+	nj["portDeviceName"] = tap ? tap->deviceName() : std::string();
+#if defined(__LINUX__) && ! defined(ZT_EXTOSDEP)
+	if (! tap || ! tap->enabled()) {
+		nj["status"] = "PORT_ERROR";
+		nj["portError"] = -999;
+	}
+#endif
 
 	OneService::NetworkSettings localSettings = ns.settings();
 
@@ -812,15 +829,6 @@ struct TcpConnection {
 
 	std::string readq;
 	std::string writeq;
-	Mutex writeq_m;
-};
-
-struct PacketRecord {
-	uint64_t now;
-	int64_t sock;
-	struct sockaddr_storage from;
-	unsigned int size;
-	uint8_t data[ZT_MAX_MTU];
 };
 
 class OneServiceImpl : public OneService {
@@ -843,19 +851,12 @@ class OneServiceImpl : public OneService {
 	httplib::Server _controlPlaneV6;
 	std::thread _serverThread;
 	std::thread _serverThreadV6;
-	bool _serverThreadRunning;
-	bool _serverThreadRunningV6;
-
-	BlockingQueue<PacketRecord*> _rxPacketQueue;
-	std::vector<PacketRecord*> _rxPacketVector;
-	std::vector<std::thread> _rxPacketThreads;
-	Mutex _rxPacketVector_m, _rxPacketThreads_m;
 	bool _multicoreEnabled;
 	bool _cpuPinningEnabled;
 	unsigned int _concurrency;
 
-	bool _allowTcpFallbackRelay;
-	bool _forceTcpRelay;
+	std::atomic<bool> _allowTcpFallbackRelay{false};
+	std::atomic<bool> _forceTcpRelay;
 	bool _allowSecondaryPort;
 	bool _enableWebServer;
 
@@ -893,25 +894,38 @@ class OneServiceImpl : public OneService {
 	Binder _binder;
 
 	// Time we last received a packet from a global address
-	uint64_t _lastDirectReceiveFromGlobal;
+	std::atomic<int64_t> _lastDirectReceiveFromGlobal;
 #ifdef ZT_TCP_FALLBACK_RELAY
 	InetAddress _fallbackRelayAddress;
-	uint64_t _lastSendToGlobalV4;
+	std::atomic<int64_t> _lastSendToGlobalV4;
 #endif
 
 	// Last potential sleep/wake event
-	uint64_t _lastRestart;
+	std::atomic<int64_t> _lastRestart;
 
 	// Deadline for the next background task service function
 	volatile int64_t _nextBackgroundTaskDeadline;
 
 	std::map<uint64_t, NetworkState> _nets;
 	Mutex _nets_m;
+	// Keep delivery independent of blocking control-plane operations (SSO,
+	// routing). The address of Network::_uPtr identifies one join generation;
+	// the packet multiplexer pins that Network until delivery completes.
+	mutable std::shared_mutex _deliveryLock;
+	std::map<void**, std::shared_ptr<EthernetTap> > _deliveryTaps;
 
 	// Active TCP/IP connections
 	std::vector<TcpConnection*> _tcpConnections;
 	Mutex _tcpConnections_m;
-	TcpConnection* _tcpFallbackTunnel;
+	// Only the poll thread dereferences the tunnel. Other threads can query its status.
+	std::atomic<TcpConnection*> _tcpFallbackTunnel;
+	// Producers serialize the queue under _tcpConnections_m. The poll loop can
+	// check for a connect request (including in-flight) or a new batch lock-free.
+	std::atomic<bool> _tcpFallbackWork{false};
+	std::string _tcpFallbackWriteq;
+#if defined(_WIN32) || defined(_WIN64)
+	std::atomic<bool> _tcpFallbackCanWake{true};
+#endif
 
 	// Termination status information
 	ReasonForTermination _termReason;
@@ -961,8 +975,6 @@ class OneServiceImpl : public OneService {
 		, _controlPlaneV6()
 		, _serverThread()
 		, _serverThreadV6()
-		, _serverThreadRunning(false)
-		, _serverThreadRunningV6(false)
 		, _forceTcpRelay(false)
 		, _primaryPort(port)
 		, _udpPortPickerCounter(0)
@@ -1008,42 +1020,81 @@ class OneServiceImpl : public OneService {
 
 	virtual ~OneServiceImpl()
 	{
+		shutdownNode();   // also covers early returns during startup
 #ifdef __WINDOWS__
 		WinFWHelper::removeICMPRules();
 #endif
 
-		_rxPacketQueue.stop();
-		_rxPacketThreads_m.lock();
-		for (auto t = _rxPacketThreads.begin(); t != _rxPacketThreads.end(); ++t) {
-			t->join();
-		}
-		_rxPacketThreads_m.unlock();
 		_binder.closeAll(_phy);
 
 #if ZT_VAULT_SUPPORT
 		curl_global_cleanup();
 #endif
 
-		_controlPlane.stop();
-		if (_serverThreadRunning) {
-			_serverThread.join();
-		}
-		_controlPlaneV6.stop();
-		if (_serverThreadRunningV6) {
-			_serverThreadV6.join();
-		}
-		_rxPacketVector_m.lock();
-		while (! _rxPacketVector.empty()) {
-			delete _rxPacketVector.back();
-			_rxPacketVector.pop_back();
-		}
-		_rxPacketVector_m.unlock();
-
 #ifdef ZT_USE_MINIUPNPC
 		delete _portMapper;
 #endif
-		delete _controller;
 		delete _rc;
+	}
+
+	void shutdownNode()
+	{
+		if (! _node) {
+			return;
+		}
+
+		// stop() is a no-op before listen_after_bind() starts. A listener
+		// that has already exited still owns a joinable thread.
+		if (_serverThread.joinable()) {
+			_controlPlane.wait_until_ready();
+			_controlPlane.stop();
+		}
+		if (_serverThreadV6.joinable()) {
+			_controlPlaneV6.wait_until_ready();
+			_controlPlaneV6.stop();
+		}
+		if (_serverThread.joinable()) {
+			_serverThread.join();
+		}
+		if (_serverThreadV6.joinable()) {
+			_serverThreadV6.join();
+		}
+
+		_node->stopMultithreading();
+		// TAP readers may re-enter the node and need _nets_m to check paths.
+		// Let them finish with the node still alive and the lock released.
+		{
+			std::map<uint64_t, NetworkState> retiring;
+			{
+				Mutex::Lock l(_nets_m);
+				std::unique_lock<std::shared_mutex> delivery(_deliveryLock);
+				_deliveryTaps.clear();
+				retiring.swap(_nets);
+			}
+			for (auto& entry : retiring) {
+				if (auto tap = entry.second.tap())
+					tap->stopReaders();
+			}
+		}
+#ifdef ZT_NONFREE_CONTROLLER
+		_node->setNetconfMaster(nullptr);
+		delete _controller;
+		_controller = nullptr;
+#endif
+
+		// No senders remain. Closing with callbacks would take
+		// _tcpConnections_m again in phyOnTcpClose().
+		{
+			Mutex::Lock l(_tcpConnections_m);
+			for (auto tc : _tcpConnections) {
+				_phy.close(tc->sock, false);
+				delete tc;
+			}
+			_tcpConnections.clear();
+			_tcpFallbackTunnel = nullptr;
+		}
+		delete _node;
+		_node = nullptr;
 	}
 
 	void setUpMultithreading()
@@ -1259,7 +1310,8 @@ class OneServiceImpl : public OneService {
 				int mgmtfd;
 				void* mgmtcookie;
 				ExtOsdep::started(&mgmtfd, &mgmtcookie);
-				_phy.wrapSocket(mgmtfd, mgmtcookie);
+				if (! _phy.wrapSocket(mgmtfd, mgmtcookie))
+					throw std::runtime_error("cannot monitor external management socket");
 			}
 #endif
 
@@ -1275,7 +1327,8 @@ class OneServiceImpl : public OneService {
 			_node->setNetconfMaster((void*)_controller);
 #endif
 
-			startHTTPControlPlane();
+			// Claim low, selectable descriptors before restoring any TAP queues.
+			refreshUdpBindings();
 
 			// Join existing networks in networks.d
 			{
@@ -1283,9 +1336,12 @@ class OneServiceImpl : public OneService {
 				for (std::vector<std::string>::iterator f(networksDotD.begin()); f != networksDotD.end(); ++f) {
 					std::size_t dot = f->find_last_of('.');
 					if ((dot == 16) && (f->substr(16) == ".conf"))
-						_node->join(Utils::hexStrToU64(f->substr(0, dot).c_str()), (void*)0, (void*)0);
+						_node->join(Utils::hexStrToU64(f->substr(0, dot).c_str()), nullptr, nullptr, true);
 				}
 			}
+
+			// Do not accept a leave while replaying a stale directory listing.
+			startHTTPControlPlane();
 
 			// Orbit existing moons in moons.d
 			{
@@ -1312,7 +1368,8 @@ class OneServiceImpl : public OneService {
 				if (! _run) {
 					_run_m.unlock();
 					_termReason_m.lock();
-					_termReason = ONE_NORMAL_TERMINATION;
+					if (_termReason == ONE_STILL_RUNNING)
+						_termReason = ONE_NORMAL_TERMINATION;
 					_termReason_m.unlock();
 					break;
 				}
@@ -1361,16 +1418,7 @@ class OneServiceImpl : public OneService {
 						}
 					}
 
-					unsigned int p[3];
-					unsigned int pc = 0;
-					for (int i = 0; i < 3; ++i) {
-						if (_ports[i])
-							p[pc++] = _ports[i];
-					}
-					if (! _forceTcpRelay) {
-						// Only bother binding UDP ports if we aren't forcing TCP-relay mode
-						_binder.refresh(_phy, p, pc, explicitBind, *this);
-					}
+					refreshUdpBindings();
 
 					lastBindRefresh = now;
 
@@ -1404,10 +1452,9 @@ class OneServiceImpl : public OneService {
 					dl = _nextBackgroundTaskDeadline;
 				}
 
-				// Close TCP fallback tunnel if we have direct UDP
-				if (! _forceTcpRelay && (_tcpFallbackTunnel) && ((now - _lastDirectReceiveFromGlobal) < (ZT_TCP_FALLBACK_AFTER / 2))) {
-					_phy.close(_tcpFallbackTunnel->sock);
-				}
+#ifdef ZT_TCP_FALLBACK_RELAY
+				serviceTcpFallback(now);
+#endif
 
 				// Sync multicast group memberships
 				if ((now - lastTapMulticastGroupCheck) >= ZT_TAP_CHECK_MULTICAST_INTERVAL) {
@@ -1437,7 +1484,15 @@ class OneServiceImpl : public OneService {
 					OSUtils::cleanDirectory((_homePath + ZT_PATH_SEPARATOR_S "peers.d").c_str(), now - 2592000000LL);	// delete older than 30 days
 				}
 
-				const unsigned long delay = (dl > now) ? (unsigned long)(dl - now) : 500;
+				unsigned long delay = (dl > now) ? (unsigned long)(dl - now) : 500;
+#if defined(ZT_TCP_FALLBACK_RELAY) && (defined(_WIN32) || defined(_WIN64))
+				// Winsock's full read set excludes Phy's wake socket. Avoid
+				// filling it with undrained writes; service an active relay by timer.
+				const bool canWake = _phy.count() < FD_SETSIZE;
+				_tcpFallbackCanWake.store(canWake, std::memory_order_relaxed);
+				if (! canWake && _tcpFallbackTunnel && delay > 10)
+					delay = 10;
+#endif
 				clockShouldBe = now + (int64_t)delay;
 				_phy.poll(delay);
 			}
@@ -1499,23 +1554,21 @@ class OneServiceImpl : public OneService {
 			_fatalErrorMessage = "unexpected exception in main thread: unknown exception";
 		}
 
-		try {
-			Mutex::Lock _l(_tcpConnections_m);
-			while (! _tcpConnections.empty())
-				_phy.close((*_tcpConnections.begin())->sock);
-		}
-		catch (...) {
-		}
-
-		{
-			Mutex::Lock _l(_nets_m);
-			_nets.clear();
-		}
-
-		delete _node;
-		_node = (Node*)0;
-
+		shutdownNode();
 		return _termReason;
+	}
+
+	void refreshUdpBindings()
+	{
+		if (_forceTcpRelay)
+			return;
+		unsigned int ports[3];
+		unsigned int count = 0;
+		for (unsigned int port : _ports) {
+			if (port)
+				ports[count++] = port;
+		}
+		_binder.refresh(_phy, ports, count, explicitBind, *this);
 	}
 
 	void readLocalSettings()
@@ -1684,7 +1737,12 @@ class OneServiceImpl : public OneService {
 	void getRoutes(uint64_t nwid, void* routeArray, unsigned int* numRoutes)
 	{
 		Mutex::Lock _l(_nets_m);
-		NetworkState& n = _nets[nwid];
+		auto it = _nets.find(nwid);
+		if (it == _nets.end()) {
+			*numRoutes = 0;
+			return;
+		}
+		NetworkState& n = it->second;
 		*numRoutes = *numRoutes < n.config().routeCount ? *numRoutes : n.config().routeCount;
 		for (unsigned int i = 0; i < *numRoutes; i++) {
 			ZT_VirtualNetworkRoute* vnr = (ZT_VirtualNetworkRoute*)routeArray;
@@ -1731,6 +1789,26 @@ class OneServiceImpl : public OneService {
 		}
 
 		return true;
+	}
+
+	void listenForControlRequests(httplib::Server& server)
+	{
+		try {
+			if (server.listen_after_bind())
+				return;
+		}
+		catch (const std::exception& error) {
+			fprintf(stderr, "ERROR: control plane listener: %s\n", error.what());
+		}
+		catch (...) {
+			fprintf(stderr, "ERROR: unexpected control plane listener failure\n");
+		}
+		{
+			Mutex::Lock lock(_termReason_m);
+			_termReason = ONE_UNRECOVERABLE_ERROR;
+			_fatalErrorMessage = "control plane listener failed";
+		}
+		terminate();
 	}
 
 	// Internal HTTP Control Plane
@@ -2255,6 +2333,9 @@ class OneServiceImpl : public OneService {
 
 			for (auto it = _nets.begin(); it != _nets.end(); ++it) {
 				NetworkState& ns = it->second;
+				if (! ns.tap()) {
+					continue;
+				}
 				json nj;
 				_networkToJson(nj, ns);
 				out.push_back(nj);
@@ -2274,10 +2355,10 @@ class OneServiceImpl : public OneService {
 
 			auto input = req.matches[1];
 			const uint64_t nwid = Utils::hexStrToU64(input.str().c_str());
-			if (_nets.find(nwid) != _nets.end()) {
+			auto it = _nets.find(nwid);
+			if (it != _nets.end() && it->second.tap()) {
 				auto out = json::object();
-				NetworkState& ns = _nets[nwid];
-				_networkToJson(out, ns);
+				_networkToJson(out, it->second);
 				setContent(req, res, out.dump());
 				return;
 			}
@@ -2295,13 +2376,21 @@ class OneServiceImpl : public OneService {
 
 			auto input = req.matches[1];
 			uint64_t wantnw = Utils::hexStrToU64(input.str().c_str());
-			_node->join(wantnw, (void*)0, (void*)0);
+			const ZT_ResultCode result = _node->join(wantnw, nullptr, nullptr, true);
 			auto out = json::object();
-			Mutex::Lock l(_nets_m);
 			bool allowDefault = false;
 
-			if (! _nets.empty()) {
-				NetworkState& ns = _nets[wantnw];
+			{
+				Mutex::Lock l(_nets_m);
+				auto it = _nets.find(wantnw);
+				if (result != ZT_RESULT_OK || it == _nets.end() || ! it->second.tap()) {
+					out["error"] = "Unable to configure virtual network port (TAP)";
+					out["nwid"] = input.str();
+					res.status = 500;
+					setContent(req, res, out.dump());
+					return;
+				}
+				NetworkState& ns = it->second;
 				try {
 					json j(OSUtils::jsonParse(req.body));
 
@@ -2327,9 +2416,7 @@ class OneServiceImpl : public OneService {
 					// discard invalid JSON
 				}
 				setNetworkSettings(wantnw, ns.settings());
-				if (ns.tap()) {
-					syncManagedStuff(ns, true, true, true);
-				}
+				syncManagedStuff(ns, true, true, true);
 
 				_networkToJson(out, ns);
 			}
@@ -2358,15 +2445,8 @@ class OneServiceImpl : public OneService {
 
 			auto input = req.matches[1];
 			auto out = json::object();
-			ZT_VirtualNetworkList* nws = _node->networks();
-			uint64_t wantnw = Utils::hexStrToU64(input.str().c_str());
-			for (unsigned long i = 0; i < nws->networkCount; ++i) {
-				if (nws->networks[i].nwid == wantnw) {
-					_node->leave(wantnw, (void**)0, (void*)0);
-					out["result"] = true;
-				}
-			}
-			_node->freeQueryResult((void*)nws);
+			const uint64_t wantnw = Utils::hexStrToU64(input.str().c_str());
+			out["result"] = _node->leave(wantnw, nullptr, nullptr, true) == ZT_RESULT_OK;
 			setContent(req, res, out.dump());
 		};
 		_controlPlane.Delete(networkPath, networkDelete);
@@ -2624,22 +2704,21 @@ class OneServiceImpl : public OneService {
 		//_controlPlaneV6.set_logger([](const httplib::Request& req, const httplib::Response& res) { fprintf(stderr, "%s", http_log(req, res).c_str()); });
 #endif
 		if (_primaryPort == 0) {
-			fprintf(stderr, "unable to determine local control port");
-			exit(-1);
+			throw std::runtime_error("unable to determine local control port");
 		}
 
 #ifndef ZT_EXTOSDEP
+		// Two listeners share the same process thread budget as all TAPs.
+		_controlPlane.new_task_queue = _controlPlaneV6.new_task_queue = [] {
+			return new httplib::ThreadPool((std::min)(16u, CPPHTTPLIB_THREAD_POOL_COUNT));
+		};
 		bool v4controlPlaneBound = false;
 		_controlPlane.set_address_family(AF_INET);
 		if (_controlPlane.bind_to_port("0.0.0.0", _primaryPort)) {
 			_serverThread = std::thread([&] {
-				_serverThreadRunning = true;
 				fprintf(stderr, "Starting Control Plane...\n");
-				if (! _controlPlane.listen_after_bind()) {
-					fprintf(stderr, "Error on listen_after_bind()\n");
-				}
+				listenForControlRequests(_controlPlane);
 				fprintf(stderr, "Control Plane Stopped\n");
-				_serverThreadRunning = false;
 			});
 			v4controlPlaneBound = true;
 		}
@@ -2652,13 +2731,9 @@ class OneServiceImpl : public OneService {
 		_controlPlaneV6.set_address_family(AF_INET6);
 		if (_controlPlaneV6.bind_to_port("::", _primaryPort)) {
 			_serverThreadV6 = std::thread([&] {
-				_serverThreadRunningV6 = true;
 				fprintf(stderr, "Starting V6 Control Plane...\n");
-				if (! _controlPlaneV6.listen_after_bind()) {
-					fprintf(stderr, "Error on V6 listen_after_bind()\n");
-				}
+				listenForControlRequests(_controlPlaneV6);
 				fprintf(stderr, "V6 Control Plane Stopped\n");
-				_serverThreadRunningV6 = false;
 			});
 			v6controlPlaneBound = true;
 		}
@@ -2668,8 +2743,7 @@ class OneServiceImpl : public OneService {
 		}
 
 		if (! v4controlPlaneBound && ! v6controlPlaneBound) {
-			fprintf(stderr, "ERROR: Could not bind control plane. Exiting...\n");
-			exit(-1);
+			throw std::runtime_error("could not bind control plane");
 		}
 #endif	 // ZT_EXTOSDEP
 	}
@@ -3235,7 +3309,7 @@ class OneServiceImpl : public OneService {
 		Metrics::udp_recv += len;
 		const uint64_t now = OSUtils::now();
 		if ((len >= 16) && (reinterpret_cast<const InetAddress*>(from)->ipScope() == InetAddress::IP_SCOPE_GLOBAL)) {
-			_lastDirectReceiveFromGlobal = now;
+			_lastDirectReceiveFromGlobal.store(now, std::memory_order_relaxed);
 		}
 		const ZT_ResultCode rc = _node->processWirePacket(nullptr, now, reinterpret_cast<int64_t>(sock), reinterpret_cast<const struct sockaddr_storage*>(from), data, len, &_nextBackgroundTaskDeadline);
 		if (ZT_ResultCode_isFatal(rc)) {
@@ -3247,6 +3321,64 @@ class OneServiceImpl : public OneService {
 			this->terminate();
 		}
 	}
+
+#ifdef ZT_TCP_FALLBACK_RELAY
+	// Called only between polls. In particular, never hold _tcpConnections_m
+	// over a Phy call that can synchronously invoke a connection handler.
+	void serviceTcpFallback(int64_t now)
+	{
+		TcpConnection* tc = _tcpFallbackTunnel.load(std::memory_order_relaxed);
+		const bool work = _tcpFallbackWork.load(std::memory_order_acquire);
+		if (! tc && ! work)
+			return;
+
+		const bool direct = now - _lastDirectReceiveFromGlobal.load(std::memory_order_relaxed) < ZT_TCP_FALLBACK_AFTER / 2;
+		const bool stop = ! _allowTcpFallbackRelay || (! _forceTcpRelay && direct);
+		if (tc) {
+			if (stop) {
+				_phy.close(tc->sock);
+			}
+			else if (work) {
+				_tcpFallbackWork.store(false, std::memory_order_relaxed);
+				_phy.setNotifyWritable(tc->sock, true);
+			}
+			return;
+		}
+
+		// A connect request stays outstanding until success or failure. The
+		// socket list is poll-thread owned, including during an async connect.
+		for (auto pending : _tcpConnections) {
+			if (pending->type == TcpConnection::TCP_TUNNEL_OUTGOING) {
+				if (stop || (now - (int64_t)pending->lastReceive >= ZT_TCP_ACTIVITY_TIMEOUT))
+					_phy.close(pending->sock);
+				return;
+			}
+		}
+		if (stop) {
+			_tcpFallbackWork.store(false, std::memory_order_relaxed);
+			return;
+		}
+
+		std::unique_ptr<TcpConnection> pending(new TcpConnection());
+		pending->type = TcpConnection::TCP_TUNNEL_OUTGOING;
+		pending->remoteAddr = _fallbackRelayAddress;
+		pending->lastReceive = now;
+		pending->parent = this;
+		_tcpConnections.push_back(pending.get());
+		tc = pending.release();
+
+		// Defer even an instant connect callback until the socket is tracked.
+		bool connected = false;
+		tc->sock = _phy.tcpConnect(reinterpret_cast<const struct sockaddr*>(&tc->remoteAddr), connected, tc, false);
+		if (! tc->sock) {
+			void* uptr = tc;
+			phyOnTcpClose(nullptr, &uptr);
+		}
+		else if (connected) {
+			phyOnTcpConnect(tc->sock, _phy.getuptr(tc->sock), true);
+		}
+	}
+#endif
 
 	inline void phyOnTcpConnect(PhySocket* sock, void** uptr, bool success)
 	{
@@ -3260,13 +3392,15 @@ class OneServiceImpl : public OneService {
 			_phy.close(sock, true);
 			return;
 		}
-		tc->sock = sock;
-
 		if (tc->type == TcpConnection::TCP_TUNNEL_OUTGOING) {
-			if (_tcpFallbackTunnel)
-				_phy.close(_tcpFallbackTunnel->sock);
-			_tcpFallbackTunnel = tc;
-			_phy.streamSend(sock, ZT_TCP_TUNNEL_HELLO, sizeof(ZT_TCP_TUNNEL_HELLO));
+			{
+				Mutex::Lock l(_tcpConnections_m);
+				_tcpFallbackWriteq.assign(ZT_TCP_TUNNEL_HELLO, sizeof(ZT_TCP_TUNNEL_HELLO));
+				_tcpFallbackTunnel = tc;
+				_tcpFallbackWork.store(false, std::memory_order_relaxed);
+			}
+			_phy.setNotifyWritable(sock, true);
+			phyOnTcpWritable(sock, uptr);
 		}
 		else {
 			_phy.close(sock, true);
@@ -3310,13 +3444,16 @@ class OneServiceImpl : public OneService {
 	{
 		TcpConnection* tc = (TcpConnection*)*uptr;
 		if (tc) {
-			if (tc == _tcpFallbackTunnel) {
-				_tcpFallbackTunnel = (TcpConnection*)0;
-			}
 			{
 				Mutex::Lock _l(_tcpConnections_m);
+				if (tc->type == TcpConnection::TCP_TUNNEL_OUTGOING) {
+					_tcpFallbackTunnel = nullptr;
+					_tcpFallbackWriteq.clear();
+					_tcpFallbackWork.store(false, std::memory_order_relaxed);
+				}
 				_tcpConnections.erase(std::remove(_tcpConnections.begin(), _tcpConnections.end(), tc), _tcpConnections.end());
 			}
+			*uptr = nullptr;
 			delete tc;
 		}
 	}
@@ -3422,29 +3559,29 @@ class OneServiceImpl : public OneService {
 	inline void phyOnTcpWritable(PhySocket* sock, void** uptr)
 	{
 		TcpConnection* tc = reinterpret_cast<TcpConnection*>(*uptr);
+		long sent = 0;
 		bool closeit = false;
 		{
-			Mutex::Lock _l(tc->writeq_m);
-			if (tc->writeq.length() > 0) {
-				long sent = (long)_phy.streamSend(sock, tc->writeq.data(), (unsigned long)tc->writeq.length(), true);
-				Metrics::tcp_send += sent;
-				if (sent > 0) {
-					if ((unsigned long)sent >= (unsigned long)tc->writeq.length()) {
-						tc->writeq.clear();
-						_phy.setNotifyWritable(sock, false);
-
-						if (tc->type == TcpConnection::TCP_HTTP_INCOMING)
-							closeit = true;	  // HTTP keep alive not supported
-					}
-					else {
-						tc->writeq.erase(tc->writeq.begin(), tc->writeq.begin() + sent);
-					}
-				}
+			Mutex::Lock l(_tcpConnections_m);
+			std::string& q = (tc->type == TcpConnection::TCP_TUNNEL_OUTGOING) ? _tcpFallbackWriteq : tc->writeq;
+			if (! q.empty()) {
+				// On failure Phy closes the socket. Defer the callback (which
+				// takes this lock and deletes tc) until after unlocking.
+				sent = _phy.streamSend(sock, q.data(), (unsigned long)q.size(), false);
+				if (sent > 0)
+					q.erase(0, (size_t)sent);
 			}
-			else {
+			if (q.empty()) {
 				_phy.setNotifyWritable(sock, false);
+				closeit = sent > 0 && tc->type == TcpConnection::TCP_HTTP_INCOMING;
 			}
 		}
+		if (sent < 0) {
+			phyOnTcpClose(sock, uptr);
+			return;
+		}
+		if (sent > 0)
+			Metrics::tcp_send += sent;
 		if (closeit)
 			_phy.close(sock);
 	}
@@ -3528,140 +3665,170 @@ class OneServiceImpl : public OneService {
 #endif
 	}
 
+	void loadNetworkSettings(uint64_t nwid, NetworkState& n)
+	{
+		char nlcpath[256];
+		OSUtils::ztsnprintf(nlcpath, sizeof(nlcpath), "%s" ZT_PATH_SEPARATOR_S "networks.d" ZT_PATH_SEPARATOR_S "%.16llx.local.conf", _homePath.c_str(), static_cast<unsigned long long>(nwid));
+		std::string nlcbuf;
+		if (OSUtils::readFile(nlcpath, nlcbuf)) {
+			Dictionary<4096> nc;
+			nc.load(nlcbuf.c_str());
+			Buffer<1024> allowManaged;
+			if (nc.get("allowManaged", allowManaged) && allowManaged.size() > 0) {
+				std::string addresses(allowManaged.begin(), allowManaged.size());
+				if (allowManaged.size() <= 5) {	  // untidy parsing for backward compatibility
+					if (allowManaged[0] == '1' || allowManaged[0] == 't' || allowManaged[0] == 'T') {
+						n.setAllowManaged(true);
+					}
+					else {
+						n.setAllowManaged(false);
+					}
+				}
+				else {
+					// this should be a list of IP addresses
+					n.setAllowManaged(true);
+					size_t pos = 0;
+					while (true) {
+						size_t nextPos = addresses.find(',', pos);
+						std::string address = addresses.substr(pos, (nextPos == std::string::npos ? addresses.size() : nextPos) - pos);
+						n.addToAllowManagedWhiteList(InetAddress(address.c_str()));
+						if (nextPos == std::string::npos)
+							break;
+						pos = nextPos + 1;
+					}
+				}
+			}
+			else {
+				n.setAllowManaged(true);
+			}
+			n.setAllowGlobal(nc.getB("allowGlobal", false));
+			n.setAllowDefault(nc.getB("allowDefault", false));
+			n.setAllowDNS(nc.getB("allowDNS", false));
+		}
+	}
+
 	inline int nodeVirtualNetworkConfigFunction(uint64_t nwid, void** nuptr, enum ZT_VirtualNetworkConfigOperation op, const ZT_VirtualNetworkConfig* nwc)
 	{
-		Mutex::Lock _l(_nets_m);
-		NetworkState& n = _nets[nwid];
-		n.setWebPort(_primaryPort);
-
-		switch (op) {
-			case ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP:
-				if (! n.tap()) {
-					try {
-						char friendlyName[128];
-						OSUtils::ztsnprintf(friendlyName, sizeof(friendlyName), "ZeroTier One [%.16llx]", static_cast<unsigned long long>(nwid));
-
-						n.setTap(EthernetTap::newInstance(nullptr, _concurrency, _cpuPinningEnabled, _homePath.c_str(), MAC(nwc->mac), nwc->mtu, (unsigned int)ZT_IF_METRIC, nwid, friendlyName, StapFrameHandler, (void*)this));
-						*nuptr = (void*)&n;
-
-						char nlcpath[256];
-						OSUtils::ztsnprintf(nlcpath, sizeof(nlcpath), "%s" ZT_PATH_SEPARATOR_S "networks.d" ZT_PATH_SEPARATOR_S "%.16llx.local.conf", _homePath.c_str(), static_cast<unsigned long long>(nwid));
-						std::string nlcbuf;
-						if (OSUtils::readFile(nlcpath, nlcbuf)) {
-							Dictionary<4096> nc;
-							nc.load(nlcbuf.c_str());
-							Buffer<1024> allowManaged;
-							if (nc.get("allowManaged", allowManaged) && allowManaged.size() > 0) {
-								std::string addresses(allowManaged.begin(), allowManaged.size());
-								if (allowManaged.size() <= 5) {	  // untidy parsing for backward compatibility
-									if (allowManaged[0] == '1' || allowManaged[0] == 't' || allowManaged[0] == 'T') {
-										n.setAllowManaged(true);
-									}
-									else {
-										n.setAllowManaged(false);
-									}
-								}
-								else {
-									// this should be a list of IP addresses
-									n.setAllowManaged(true);
-									size_t pos = 0;
-									while (true) {
-										size_t nextPos = addresses.find(',', pos);
-										std::string address = addresses.substr(pos, (nextPos == std::string::npos ? addresses.size() : nextPos) - pos);
-										n.addToAllowManagedWhiteList(InetAddress(address.c_str()));
-										if (nextPos == std::string::npos)
-											break;
-										pos = nextPos + 1;
-									}
-								}
-							}
-							else {
-								n.setAllowManaged(true);
-							}
-							n.setAllowGlobal(nc.getB("allowGlobal", false));
-							n.setAllowDefault(nc.getB("allowDefault", false));
-							n.setAllowDNS(nc.getB("allowDNS", false));
-						}
-					}
-					catch (std::exception& exc) {
-#ifdef __WINDOWS__
-						FILE* tapFailLog = fopen((_homePath + ZT_PATH_SEPARATOR_S "port_error_log.txt").c_str(), "a");
-						if (tapFailLog) {
-							fprintf(tapFailLog, "%.16llx: %s" ZT_EOL_S, (unsigned long long)nwid, exc.what());
-							fclose(tapFailLog);
-						}
-#else
-						fprintf(stderr, "ERROR: unable to configure virtual network port: %s" ZT_EOL_S, exc.what());
-#endif
-						_nets.erase(nwid);
-						return -999;
-					}
-					catch (...) {
-						return -999;   // tap init failed
-					}
-				}
-				// After setting up tap, fall through to CONFIG_UPDATE since we also want to do this...
-
-			case ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE:
-				n.setConfig(nwc);
-
-				if (n.tap()) {	 // sanity check
-#if defined(__WINDOWS__) && ! defined(ZT_SDK)
-					// wait for up to 5 seconds for the WindowsEthernetTap to actually be initialized
-					//
-					// without WindowsEthernetTap::isInitialized() returning true, the won't actually
-					// be online yet and setting managed routes on it will fail.
-					//
-					// Release _nets_m for the duration of this wait.
-					std::shared_ptr<EthernetTap> tapCopy = n.tap();
-					_nets_m.unlock();
-					const int MAX_SLEEP_COUNT = 500;
-					for (int i = 0; ! ((WindowsEthernetTap*)(tapCopy.get()))->isInitialized() && i < MAX_SLEEP_COUNT; i++) {
-						Sleep(10);
-					}
-					_nets_m.lock();
-					// Re-look it up and bail if it was removed while we were sleeping.
-					std::map<uint64_t, NetworkState>::iterator nit = _nets.find(nwid);
-					if (nit == _nets.end() || ! nit->second.tap()) {
-						return -999;
-					}
-#endif
-					syncManagedStuff(n, true, true, true);
-					n.tap()->setMtu(nwc->mtu);
-				}
-				else {
-					_nets.erase(nwid);
-					return -999;   // tap init failed
-				}
-				break;
-
-			case ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DOWN:
-			case ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY:
-				if (n.tap()) {	 // sanity check
-#if defined(__WINDOWS__) && ! defined(ZT_SDK)
-					std::string winInstanceId(((WindowsEthernetTap*)(n.tap().get()))->instanceId());
-#endif
-					*nuptr = (void*)0;
-					n.tap().reset();
-					_nets.erase(nwid);
-#if defined(__WINDOWS__) && ! defined(ZT_SDK)
-					if ((op == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY) && (winInstanceId.length() > 0)) {
-						WindowsEthernetTap::deletePersistentTapDevice(winInstanceId.c_str());
-						WinFWHelper::removeICMPRules(nwid);
-					}
-#endif
-					if (op == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY) {
-						char nlcpath[256];
-						OSUtils::ztsnprintf(nlcpath, sizeof(nlcpath), "%s" ZT_PATH_SEPARATOR_S "networks.d" ZT_PATH_SEPARATOR_S "%.16llx.local.conf", _homePath.c_str(), static_cast<unsigned long long>(nwid));
-						OSUtils::rm(nlcpath);
-					}
-				}
-				else {
-					_nets.erase(nwid);
-				}
-				break;
+		if (! nuptr) {
+			return -999;
 		}
-		return 0;
+		// Keep a reference across erase and release it only after unlocking.
+		std::shared_ptr<EthernetTap> tap;
+		std::unique_lock<Mutex> lock(_nets_m);
+		auto it = _nets.find(nwid);
+		if (op == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP && it != _nets.end()) {
+			op = ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE;
+		}
+		if (op != ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP) {
+			if (it == _nets.end() || *nuptr != &it->second || ! it->second.tap()) {
+				// A late update/down must not recreate a port or affect a rejoin.
+				return op == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE ? -999 : 0;
+			}
+			tap = it->second.tap();
+		}
+
+		if (op == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DOWN || op == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY) {
+#if defined(__WINDOWS__) && ! defined(ZT_SDK)
+			std::string winInstanceId(((WindowsEthernetTap*)(tap.get()))->instanceId());
+#endif
+			{
+				std::unique_lock<std::shared_mutex> delivery(_deliveryLock);
+				_deliveryTaps.erase(nuptr);
+			}
+			*nuptr = nullptr;
+			_nets.erase(it);
+			lock.unlock();
+			tap->stopReaders();
+			tap.reset();
+#if defined(__WINDOWS__) && ! defined(ZT_SDK)
+			if (op == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY && ! winInstanceId.empty()) {
+				WindowsEthernetTap::deletePersistentTapDevice(winInstanceId.c_str());
+				WinFWHelper::removeICMPRules(nwid);
+			}
+#endif
+			return 0;
+		}
+
+		try {
+			if (op == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP) {
+				// Node serializes UP and DESTROY. Do not expose an unfinished
+				// port, or hold the map lock while a constructor unwinds readers.
+				lock.unlock();
+				unsigned int concurrency;
+				bool pinning;
+				{
+					Mutex::Lock l(_localConfig_m);
+					concurrency = _concurrency;
+					pinning = _cpuPinningEnabled;
+				}
+				char friendlyName[128];
+				OSUtils::ztsnprintf(friendlyName, sizeof(friendlyName), "ZeroTier One [%.16llx]", static_cast<unsigned long long>(nwid));
+				tap = EthernetTap::newInstance(nullptr, concurrency, pinning, _homePath.c_str(), MAC(nwc->mac), nwc->mtu, (unsigned int)ZT_IF_METRIC, nwid, friendlyName, StapFrameHandler, (void*)this);
+				if (! tap) {
+					throw std::runtime_error("could not create TAP");
+				}
+				lock.lock();
+				NetworkState& n = _nets[nwid];
+				n.setWebPort(_primaryPort);
+				n.setTap(tap);
+				*nuptr = &n;
+				loadNetworkSettings(nwid, n);
+				it = _nets.find(nwid);
+			}
+
+#if defined(__LINUX__) && ! defined(ZT_EXTOSDEP)
+			if (! tap->enabled())
+				throw std::runtime_error("TAP queue unavailable");
+			tap->setMtu(nwc->mtu);
+#endif
+			it->second.setConfig(nwc);
+#if defined(__WINDOWS__) && ! defined(ZT_SDK)
+			// Give Windows up to five seconds to initialize before setting routes.
+			lock.unlock();
+			for (int i = 0; ! ((WindowsEthernetTap*)tap.get())->isInitialized() && i < 500; ++i) {
+				Sleep(10);
+			}
+			lock.lock();
+			it = _nets.find(nwid);
+			if (it == _nets.end() || it->second.tap() != tap) {
+				return -999;
+			}
+#endif
+			syncManagedStuff(it->second, true, true, true);
+#if ! defined(__LINUX__) || defined(ZT_EXTOSDEP)
+			tap->setMtu(nwc->mtu);
+#endif
+			if (op == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP) {
+				std::unique_lock<std::shared_mutex> delivery(_deliveryLock);
+				_deliveryTaps.emplace(nuptr, tap);
+			}
+			return 0;
+		}
+		catch (const std::exception& exc) {
+#ifdef __WINDOWS__
+			FILE* tapFailLog = fopen((_homePath + ZT_PATH_SEPARATOR_S "port_error_log.txt").c_str(), "a");
+			if (tapFailLog) {
+				fprintf(tapFailLog, "%.16llx: %s" ZT_EOL_S, (unsigned long long)nwid, exc.what());
+				fclose(tapFailLog);
+			}
+#else
+			fprintf(stderr, "ERROR: unable to configure virtual network port %.16llx: %s" ZT_EOL_S, (unsigned long long)nwid, exc.what());
+#endif
+		}
+		catch (...) {
+			fprintf(stderr, "ERROR: unable to configure virtual network port %.16llx" ZT_EOL_S, (unsigned long long)nwid);
+		}
+		if (op == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP && lock.owns_lock()) {
+			*nuptr = nullptr;
+			_nets.erase(nwid);
+			lock.unlock();
+			if (tap)
+				tap->stopReaders();
+		}
+		else if (lock.owns_lock() && it != _nets.end()) {
+			it->second.markPortError();
+		}
+		return -999;
 	}
 
 	inline void nodeEventCallback(enum ZT_Event event, const void* metaData)
@@ -3844,6 +4011,10 @@ class OneServiceImpl : public OneService {
 		}
 		else {
 			OSUtils::rm(p);
+			if (type == ZT_STATE_OBJECT_NETWORK_CONFIG) {
+				OSUtils::ztsnprintf(p, sizeof(p), "%s" ZT_PATH_SEPARATOR_S "%.16llx.local.conf", dirname, static_cast<unsigned long long>(id[0]));
+				OSUtils::rm(p);
+			}
 		}
 	}
 
@@ -3978,66 +4149,62 @@ class OneServiceImpl : public OneService {
 		return -1;
 	}
 
+#ifdef ZT_TCP_FALLBACK_RELAY
+	void queueTcpFallback(const struct sockaddr_in* addr, const void* data, unsigned int len, bool requestConnect)
+	{
+		{
+			Mutex::Lock l(_tcpConnections_m);
+			if (_tcpFallbackTunnel.load(std::memory_order_relaxed)) {
+				std::string& q = _tcpFallbackWriteq;
+				// Bound complete frames including the fake TLS header and IPv4 endpoint.
+				constexpr size_t maxQueue = 64 * 1024;
+				constexpr size_t overhead = 5 + 7;
+				if (len > maxQueue - overhead || q.size() > maxQueue - overhead - len)
+					return;
+				const bool wasEmpty = q.empty();
+				const unsigned int mlen = len + 7;
+				const char header[] = { 0x17, 0x03, 0x03, (char)(mlen >> 8), (char)(mlen & 0xff), 4 };
+				q.reserve(q.size() + overhead + len);
+				q.append(header, sizeof(header));
+				q.append(reinterpret_cast<const char*>(&addr->sin_addr.s_addr), 4);
+				q.append(reinterpret_cast<const char*>(&addr->sin_port), 2);
+				q.append(static_cast<const char*>(data), len);
+				if (! wasEmpty)
+					return;   // already armed or a wakeup is outstanding
+			}
+			else if (! requestConnect) {
+				return;
+			}
+			if (_tcpFallbackWork.exchange(true, std::memory_order_release))
+				return;
+		}
+		// whack() writes to a blocking pipe/socket. Coalesce requests and
+		// never hold the queue lock while waking the poll thread.
+#if defined(_WIN32) || defined(_WIN64)
+		if (! _tcpFallbackCanWake.load(std::memory_order_relaxed))
+			return;
+#endif
+		_phy.whack();
+	}
+#endif
+
 	inline int nodeWirePacketSendFunction(const int64_t localSocket, const struct sockaddr_storage* addr, const void* data, unsigned int len, unsigned int ttl)
 	{
 #ifdef ZT_TCP_FALLBACK_RELAY
-		if (_allowTcpFallbackRelay) {
-			if (addr->ss_family == AF_INET) {
-				// TCP fallback tunnel support, currently IPv4 only
-				if ((len >= 16) && (reinterpret_cast<const InetAddress*>(addr)->ipScope() == InetAddress::IP_SCOPE_GLOBAL)) {
-					// Engage TCP tunnel fallback if we haven't received anything valid from a global
-					// IP address in ZT_TCP_FALLBACK_AFTER milliseconds. If we do start getting
-					// valid direct traffic we'll stop using it and close the socket after a while.
-					const int64_t now = OSUtils::now();
-					if (_forceTcpRelay || (((now - _lastDirectReceiveFromGlobal) > ZT_TCP_FALLBACK_AFTER) && ((now - _lastRestart) > ZT_TCP_FALLBACK_AFTER))) {
-						if (_tcpFallbackTunnel) {
-							bool flushNow = false;
-							{
-								Mutex::Lock _l(_tcpFallbackTunnel->writeq_m);
-								if (_tcpFallbackTunnel->writeq.size() < (1024 * 64)) {
-									if (_tcpFallbackTunnel->writeq.length() == 0) {
-										_phy.setNotifyWritable(_tcpFallbackTunnel->sock, true);
-										flushNow = true;
-									}
-									const unsigned long mlen = len + 7;
-									_tcpFallbackTunnel->writeq.push_back((char)0x17);
-									_tcpFallbackTunnel->writeq.push_back((char)0x03);
-									_tcpFallbackTunnel->writeq.push_back((char)0x03);	// fake TLS 1.2 header
-									_tcpFallbackTunnel->writeq.push_back((char)((mlen >> 8) & 0xff));
-									_tcpFallbackTunnel->writeq.push_back((char)(mlen & 0xff));
-									_tcpFallbackTunnel->writeq.push_back((char)4);	 // IPv4
-									_tcpFallbackTunnel->writeq.append(reinterpret_cast<const char*>(reinterpret_cast<const void*>(&(reinterpret_cast<const struct sockaddr_in*>(addr)->sin_addr.s_addr))), 4);
-									_tcpFallbackTunnel->writeq.append(reinterpret_cast<const char*>(reinterpret_cast<const void*>(&(reinterpret_cast<const struct sockaddr_in*>(addr)->sin_port))), 2);
-									_tcpFallbackTunnel->writeq.append((const char*)data, len);
-								}
-							}
-							if (flushNow) {
-								void* tmpptr = (void*)_tcpFallbackTunnel;
-								phyOnTcpWritable(_tcpFallbackTunnel->sock, &tmpptr);
-							}
-						}
-						else if (_forceTcpRelay || (((now - _lastSendToGlobalV4) < ZT_TCP_FALLBACK_AFTER) && ((now - _lastSendToGlobalV4) > (ZT_PING_CHECK_INTERVAL / 2)))) {
-							const InetAddress addr(_fallbackRelayAddress);
-							TcpConnection* tc = new TcpConnection();
-							{
-								Mutex::Lock _l(_tcpConnections_m);
-								_tcpConnections.push_back(tc);
-							}
-							tc->type = TcpConnection::TCP_TUNNEL_OUTGOING;
-							tc->remoteAddr = addr;
-							tc->lastReceive = OSUtils::now();
-							tc->parent = this;
-							tc->sock = (PhySocket*)0;	// set in connect handler
-							tc->messageSize = 0;
-							bool connected = false;
-							_phy.tcpConnect(reinterpret_cast<const struct sockaddr*>(&addr), connected, (void*)tc, true);
-						}
-					}
-					_lastSendToGlobalV4 = now;
-				}
+		const bool forceTcp = _forceTcpRelay.load(std::memory_order_relaxed);
+		if (_allowTcpFallbackRelay.load(std::memory_order_relaxed) && addr->ss_family == AF_INET && len >= 16 &&
+			reinterpret_cast<const InetAddress*>(addr)->ipScope() == InetAddress::IP_SCOPE_GLOBAL) {
+			// Only enter the relay queue after a sustained lack of direct traffic.
+			const int64_t now = OSUtils::now();
+			if (forceTcp || ((now - _lastDirectReceiveFromGlobal.load(std::memory_order_relaxed) > ZT_TCP_FALLBACK_AFTER) &&
+							 (now - _lastRestart.load(std::memory_order_relaxed) > ZT_TCP_FALLBACK_AFTER))) {
+				const int64_t elapsed = now - _lastSendToGlobalV4.load(std::memory_order_relaxed);
+				const bool requestConnect = forceTcp || (elapsed < ZT_TCP_FALLBACK_AFTER && elapsed > ZT_PING_CHECK_INTERVAL / 2);
+				queueTcpFallback(reinterpret_cast<const struct sockaddr_in*>(addr), data, len, requestConnect);
 			}
+			_lastSendToGlobalV4.store(now, std::memory_order_relaxed);
 		}
-		if (_forceTcpRelay) {
+		if (forceTcp) {
 			// Shortcut here so that we don't emit any UDP packets
 			return 0;
 		}
@@ -4046,28 +4213,24 @@ class OneServiceImpl : public OneService {
 		// Even when relaying we still send via UDP. This way if UDP starts
 		// working we can instantly "fail forward" to it and stop using TCP
 		// proxy fallback, which is slow.
-		if ((localSocket != -1) && (localSocket != 0) && (_binder.isUdpSocketValid((PhySocket*)((uintptr_t)localSocket)))) {
-			if ((ttl) && (addr->ss_family == AF_INET)) {
-				_phy.setIp4UdpTtl((PhySocket*)((uintptr_t)localSocket), ttl);
-			}
-			const bool r = _phy.udpSend((PhySocket*)((uintptr_t)localSocket), (const struct sockaddr*)addr, data, len);
-			if ((ttl) && (addr->ss_family == AF_INET)) {
-				_phy.setIp4UdpTtl((PhySocket*)((uintptr_t)localSocket), 255);
-			}
-			return ((r) ? 0 : -1);
-		}
-		else {
-			return ((_binder.udpSendAll(_phy, addr, data, len, ttl)) ? 0 : -1);
-		}
+		PhySocket* preferred = localSocket == -1 ? nullptr : reinterpret_cast<PhySocket*>(static_cast<uintptr_t>(localSocket));
+		return _binder.udpSend(_phy, preferred, addr, data, len, ttl) ? 0 : -1;
 	}
 
 	inline void nodeVirtualNetworkFrameFunction(uint64_t nwid, void** nuptr, uint64_t sourceMac, uint64_t destMac, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len)
 	{
-		NetworkState* n = reinterpret_cast<NetworkState*>(*nuptr);
-		if ((! n) || (! n->tap())) {
-			return;
+		std::shared_ptr<EthernetTap> tap;
+		{
+			std::shared_lock<std::shared_mutex> delivery(_deliveryLock);
+			auto it = _deliveryTaps.find(nuptr);
+			if (it == _deliveryTaps.end()) {
+				return;
+			}
+			tap = it->second;
 		}
-		n->tap()->put(MAC(sourceMac), MAC(destMac), etherType, data, len);
+		if (tap) {
+			tap->put(MAC(sourceMac), MAC(destMac), etherType, data, len);
+		}
 	}
 
 	inline int nodePathCheckFunction(uint64_t ztaddr, const int64_t localSocket, const struct sockaddr_storage* remoteAddr)

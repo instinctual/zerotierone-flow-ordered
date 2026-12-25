@@ -667,14 +667,24 @@ class ThreadPool : public TaskQueue {
 public:
   explicit ThreadPool(size_t n, size_t mqr = 0)
       : shutdown_(false), max_queued_requests_(mqr) {
-    while (n) {
-      threads_.emplace_back(worker(*this));
-      n--;
+#ifndef CPPHTTPLIB_NO_EXCEPTIONS
+    try {
+#endif
+      threads_.reserve(n);
+      while (n) {
+        threads_.emplace_back(worker(*this));
+        n--;
+      }
+#ifndef CPPHTTPLIB_NO_EXCEPTIONS
+    } catch (...) {
+      shutdown();
+      throw;
     }
+#endif
   }
 
   ThreadPool(const ThreadPool &) = delete;
-  ~ThreadPool() override = default;
+  ~ThreadPool() override { shutdown(); }
 
   bool enqueue(std::function<void()> fn) override {
     {
@@ -700,7 +710,7 @@ public:
 
     // Join...
     for (auto &t : threads_) {
-      t.join();
+      if (t.joinable()) { t.join(); }
     }
   }
 
@@ -2982,10 +2992,12 @@ private:
 };
 #endif
 
-inline bool keep_alive(socket_t sock, time_t keep_alive_timeout_sec) {
+inline bool keep_alive(const std::atomic<socket_t> &svr_sock, socket_t sock,
+                       time_t keep_alive_timeout_sec) {
   using namespace std::chrono;
   auto start = steady_clock::now();
   while (true) {
+    if (svr_sock == INVALID_SOCKET) { return false; }
     auto val = select_read(sock, 0, 10000);
     if (val < 0) {
       return false;
@@ -3010,7 +3022,7 @@ process_server_socket_core(const std::atomic<socket_t> &svr_sock, socket_t sock,
   auto ret = false;
   auto count = keep_alive_max_count;
   while (svr_sock != INVALID_SOCKET && count > 0 &&
-         keep_alive(sock, keep_alive_timeout_sec)) {
+         keep_alive(svr_sock, sock, keep_alive_timeout_sec)) {
     auto close_connection = count == 1;
     auto connection_closed = false;
     ret = callback(close_connection, connection_closed);

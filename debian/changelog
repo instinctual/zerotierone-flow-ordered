@@ -1,3 +1,22 @@
+zerotier-one (1.16.2+instinctual5) unstable; urgency=medium
+
+  * Keep Linux TAP flows on stable queues across reply traffic. Harden TAP
+    setup, polling, MTU changes, join failures and shutdown under load.
+  * Stop multiplexer workers before destroying network state.
+  * Validate descriptor bounds, aggregate UDP grants and coordinate startup
+    ceiling updates. Strengthen socket and multicore regression coverage.
+  * Include upstream license notices and declare build prerequisites.
+
+ -- Instinctual Engineering <engineering@instinctual.com>  Thu, 24 Dec 2026 13:50:00 -0800
+
+zerotier-one (1.16.2+instinctual4) unstable; urgency=medium
+
+  * Raise low Linux UDP buffer ceilings before the daemon drops privileges.
+  * Report actual physical UDP buffer grants at startup and warn on capping.
+  * Declare the runtime library dependencies calculated for the target release.
+
+ -- Instinctual Engineering <engineering@instinctual.com>  Thu, 24 Dec 2026 13:22:00 -0800
+
 zerotier-one (1.16.2+instinctual3) unstable; urgency=medium
 
   * Increase physical UDP send buffers to 2 MiB for burst headroom.

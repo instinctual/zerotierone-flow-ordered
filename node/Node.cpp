@@ -111,6 +111,10 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 		}
 	}
 
+	// Construction of any of the placement-new objects below can fail.
+	RR->t = nullptr;
+	RR->bc = nullptr;
+	RR->pm = nullptr;
 	char* m = (char*)0;
 	try {
 		const unsigned long ts = sizeof(Trace) + (((sizeof(Trace) & 0xf) != 0) ? (16 - (sizeof(Trace) & 0xf)) : 0);
@@ -145,6 +149,12 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 		RR->pm = new (m) PacketMultiplexer(RR);
 	}
 	catch (...) {
+		if (RR->pm) {
+			RR->pm->~PacketMultiplexer();
+		}
+		if (RR->bc) {
+			RR->bc->~Bond();
+		}
 		if (RR->sa) {
 			RR->sa->~SelfAwareness();
 		}
@@ -160,13 +170,7 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 		if (RR->t) {
 			RR->t->~Trace();
 		}
-		if (RR->bc) {
-			RR->bc->~Bond();
-		}
-		if (RR->pm) {
-			RR->pm->~PacketMultiplexer();
-		}
-		::free(m);
+		::free(RR->rtmem);
 		throw;
 	}
 
@@ -175,6 +179,7 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 
 Node::~Node()
 {
+	stopMultithreading();
 	{
 		Mutex::Lock _l(_networks_m);
 		_networks.clear();	 // destroy all networks before shutdown
@@ -237,6 +242,11 @@ ZT_ResultCode Node::processVirtualNetworkFrame(
 void Node::initMultithreading(unsigned int concurrency, bool cpuPinningEnabled)
 {
 	RR->pm->setUpPostDecodeReceiveThreads(concurrency, cpuPinningEnabled);
+}
+
+void Node::stopMultithreading()
+{
+	RR->pm->stop();
 }
 
 // Closure used to ping upstream and active/online peers
@@ -458,18 +468,38 @@ ZT_ResultCode Node::processBackgroundTasks(void* tptr, int64_t now, volatile int
 	return ZT_RESULT_OK;
 }
 
-ZT_ResultCode Node::join(uint64_t nwid, void* uptr, void* tptr)
+ZT_ResultCode Node::join(uint64_t nwid, void* uptr, void* tptr, bool requirePort)
 {
-	Mutex::Lock _l(_networks_m);
-	SharedPtr<Network>& nw = _networks[nwid];
-	if (! nw) {
-		nw = SharedPtr<Network>(new Network(RR, tptr, nwid, uptr, (const NetworkConfig*)0));
+	// Serialize port lifecycle callbacks, but allow TAP readers to look up
+	// networks while their port is being created or torn down.
+	Mutex::Lock op(_networkOps_m);
+	if (belongsToNetwork(nwid)) {
+		return ZT_RESULT_OK;
 	}
+	SharedPtr<Network> nw(new Network(RR, tptr, nwid, uptr, (const NetworkConfig*)0));
+	// OneService sets the user pointer on synchronous port creation. Don't
+	// publish a failed join: retry must run UP again, without deleting saved
+	// configuration. Other API clients may legitimately leave this null.
+	if (requirePort && ! *nw->userPtr()) {
+		return ZT_RESULT_ERROR_NETWORK_NOT_FOUND;
+	}
+	{
+		Mutex::Lock l(_networks_m);
+		_networks.set(nwid, nw);
+	}
+	nw->persistMembership(tptr);
 	return ZT_RESULT_OK;
 }
 
-ZT_ResultCode Node::leave(uint64_t nwid, void** uptr, void* tptr)
+ZT_ResultCode Node::leave(uint64_t nwid, void** uptr, void* tptr, bool forgetSaved)
 {
+	Mutex::Lock op(_networkOps_m);
+	if (forgetSaved && ! belongsToNetwork(nwid)) {
+		// A failed startup restore has state on disk but no published port.
+		const uint64_t stateId[2] = { nwid, 0 };
+		stateObjectDelete(tptr, ZT_STATE_OBJECT_NETWORK_CONFIG, stateId);
+		return ZT_RESULT_OK;
+	}
 	ZT_VirtualNetworkConfig ctmp;
 	void** nUserPtr = (void**)0;
 	// Keep a local SharedPtr to the network so we can call the destroy
@@ -492,7 +522,7 @@ ZT_ResultCode Node::leave(uint64_t nwid, void** uptr, void* tptr)
 
 		// Move the SharedPtr out and erase the map entry atomically with
 		// destroy(), under the same lock. From here on _networks does not
-		// contain this nwid; a concurrent join() will construct fresh.
+		// contain this nwid; the next join() will construct fresh.
 		nwHold = *nw;
 		_networks.erase(nwid);
 	}
