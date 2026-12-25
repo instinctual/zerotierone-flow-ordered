@@ -557,19 +557,27 @@ class Binder {
 
 
 	/**
-	 * @param s Socket object
-	 * @param nameBuf Buffer to store name of interface which this Socket object is bound to
-	 * @param buflen Length of buffer to copy name into
+	 * A retained Path can outlive its Phy socket. Compare its opaque token
+	 * only; copy both fields while the current binding is locked. Explicit
+	 * bindings may have no interface name, so an empty name is not a miss.
 	 */
-	void getIfName(PhySocket* s, char* nameBuf, int buflen) const
+	bool getBinding(uint64_t localSocket, char* nameBuf, unsigned int buflen, uint16_t* localPort = nullptr) const
 	{
+		if (localPort)
+			*localPort = 0;
+		if (! nameBuf || ! buflen)
+			return false;
+		nameBuf[0] = 0;
 		std::shared_lock<std::shared_mutex> lock(_lock);
 		for (unsigned int b = 0, c = _bindingCount; b < c; ++b) {
-			if (_bindings[b].udpSock == s) {
-				memcpy(nameBuf, _bindings[b].ifname, buflen);
-				break;
+			if (reinterpret_cast<uintptr_t>(_bindings[b].udpSock) == localSocket) {
+				Utils::scopy(nameBuf, buflen, _bindings[b].ifname);
+				if (localPort)
+					*localPort = _bindings[b].address.port();
+				return true;
 			}
 		}
+		return false;
 	}
 
   private:

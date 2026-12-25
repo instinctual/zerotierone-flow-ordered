@@ -15,8 +15,14 @@
 #include "Network.hpp"
 #include "RuntimeEnvironment.hpp"
 
+#ifdef __LINUX__
+#include "DeliveryFlow.hpp"
+#endif
+
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -42,10 +48,13 @@ class PacketMultiplexer {
 		unsigned int vlanId;
 		uint8_t data[ZT_MAX_MTU];
 		unsigned int len;
+#ifdef __LINUX__
+		unsigned int orderBucket;
+#endif
 	};
 	typedef std::unique_ptr<PacketRecord> PacketPtr;
 	typedef BlockingQueue<PacketPtr> PacketQueue;
-	enum Mode { DIRECT, QUEUED, STOPPED };
+	enum Mode { DIRECT, SINGLE_QUEUE, MULTI_QUEUE, STOPPED };
 
 	void stopWorkers();
 
@@ -54,7 +63,21 @@ class PacketMultiplexer {
 	Mutex _lifecycle_m;
 	std::vector<std::shared_ptr<PacketQueue> > _rxPacketQueues;
 	std::vector<std::thread> _rxThreads;
-	Mutex _pool_m;
+	std::mutex _pool_m;
+#ifdef __LINUX__
+	friend struct DeliveryWaiterTest;   // Observe shutdown preconditions without timing guesses.
+	// Bounded by address-hash buckets, not by traffic or peer count. All
+	// fields below use the same lock as packet checkout and recycling.
+	struct OrderBucket {
+		size_t pending = 0;
+		unsigned int next = 0, serving = 0;
+		bool fragment = false;
+	};
+	OrderBucket _order[DeliveryFlow::Order::count];
+	std::condition_variable _drained;
+	unsigned int _waiters = 0;
+	void complete(unsigned int bucket);
+#endif
 	std::vector<PacketPtr> _pool;
 };
 

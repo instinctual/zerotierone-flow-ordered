@@ -211,7 +211,7 @@ Node::~Node()
 
 ZT_ResultCode Node::processWirePacket(void* tptr, int64_t now, int64_t localSocket, const struct sockaddr_storage* remoteAddress, const void* packetData, unsigned int packetLength, volatile int64_t* nextBackgroundTaskDeadline)
 {
-	_now = now;
+	_now.store(now, std::memory_order_relaxed);
 	RR->sw->onRemotePacket(tptr, localSocket, *(reinterpret_cast<const InetAddress*>(remoteAddress)), packetData, packetLength);
 	return ZT_RESULT_OK;
 }
@@ -228,7 +228,7 @@ ZT_ResultCode Node::processVirtualNetworkFrame(
 	unsigned int frameLength,
 	volatile int64_t* nextBackgroundTaskDeadline)
 {
-	_now = now;
+	_now.store(now, std::memory_order_relaxed);
 	SharedPtr<Network> nw(this->network(nwid));
 	if (nw) {
 		RR->sw->onLocalEthernet(tptr, nw, MAC(sourceMac), MAC(destMac), etherType, vlanId, frameData, frameLength);
@@ -327,7 +327,7 @@ class _PingPeersThatNeedPing {
 
 ZT_ResultCode Node::processBackgroundTasks(void* tptr, int64_t now, volatile int64_t* nextBackgroundTaskDeadline)
 {
-	_now = now;
+	_now.store(now, std::memory_order_relaxed);
 	Mutex::Lock bl(_backgroundTasksLock);
 
 	// Process background bond tasks
@@ -617,14 +617,14 @@ ZT_PeerList* Node::peers() const
 			p->versionMinor = -1;
 			p->versionRev = -1;
 		}
-		p->latency = pi->second->latency(_now);
+		p->latency = pi->second->latency(now());
 		if (p->latency >= 0xffff) {
 			p->latency = -1;
 		}
 		p->role = RR->topology->role(pi->second->identity().address());
 
-		std::vector<SharedPtr<Path> > paths(pi->second->paths(_now));
-		SharedPtr<Path> bestp(pi->second->getAppropriatePath(_now, false));
+		std::vector<SharedPtr<Path> > paths(pi->second->paths(now()));
+		SharedPtr<Path> bestp(pi->second->getAppropriatePath(now(), false));
 		p->pathCount = 0;
 		for (std::vector<SharedPtr<Path> >::iterator path(paths.begin()); path != paths.end(); ++path) {
 			if ((*path)->valid()) {

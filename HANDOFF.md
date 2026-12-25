@@ -1,22 +1,23 @@
 # Instinctual ZeroTier One — build handoff
 
-The latest qualified **Linux amd64 candidate** is `1.16.2+instinctual5` on
-the fork's `1.16.2` branch. The tested source is
-`6970c50de4bfb2178d25f17e998ec783de275deb`. Both Ubuntu build snapshots
-matched the reviewed changes, except for their target-specific changelog
-versions. Use that commit for source comparisons, not a moving branch tip.
+The latest **Linux amd64 candidate** is `1.16.2+instinctual7`. The qualified
+source commit is `d272faec3769e193e2e4b8ba0e0d9ee2074f57fc`. The matching
++6 baseline is `c8bca432771975443166ed885c00e36ae36e1312`. Use these commits
+or the package checksums below, not a bare `1.16.2` ref: this fork's branch
+and the upstream tag have the same name.
 
-Next step: a controlled, two-endpoint UDP/SRT trial. Measure throughput,
-sequence gaps and reordering, latency, TAP drops and UDP buffer errors under
-load. Guest results below do not establish end-to-end performance.
+Start a four-vCPU relay with two workers and CPU pinning off. The
+[relay trials](LATENCY-TRIALS.md) distinguish complete-frame delivery,
+live TAP counters, and network RTT. None measures display latency.
 
 ## Builder requirement
 
 Use the dedicated Linux Builder VM for package builds. Keep ZeroTier's
 rootless Podman storage, temporary snapshots, builds and logs in a private
 directory on the Builder's local filesystem. Do not install candidates on
-the Builder, the authoring workstation or production machines. Use disposable
-guests for package lifecycle and kernel-limit tests. Local operators can keep
+the Builder or the authoring workstation. Use disposable guests for package
+lifecycle and kernel-limit tests. Live trials require separate approval for
+each target and an independent recovery path. Local operators can keep
 connection details, private paths and cache locations in `HANDOFF.local.md`.
 
 ## Artifact naming requirement
@@ -33,8 +34,8 @@ dist/ubuntu-<release>/zerotier-one_<version>+ubuntu<release>_<arch>.deb
 Examples:
 
 ```text
-dist/ubuntu-24.04.4/zerotier-one_1.16.2+instinctual5+ubuntu24.04.4_amd64.deb
-dist/ubuntu-26.04/zerotier-one_1.16.2+instinctual5+ubuntu26.04_amd64.deb
+dist/ubuntu-24.04.4/zerotier-one_1.16.2+instinctual7+ubuntu24.04.4_amd64.deb
+dist/ubuntu-26.04/zerotier-one_1.16.2+instinctual7+ubuntu26.04_amd64.deb
 ```
 
 Do not publish a generically named `.deb` whose target userspace cannot be
@@ -51,6 +52,8 @@ upstream branch tip `fe29cd888` have identical source trees. The patch history:
 039f05bb2 Increase physical UDP receive buffer
 15e920b2f Increase physical UDP send buffer
 6970c50de Include +4 UDP ceiling handling and +5 Linux reliability fixes
+c8bca4327 Distribute Linux delivery by flow; reconcile addresses and handle multipart netlink
+d272faec3 Keep padded UDP on its flow worker and retire withdrawn UDP bond paths
 ```
 
 Linux TAP multiqueue uses effective `concurrency`: one active TAP queue and
@@ -83,6 +86,117 @@ It checks the target release and external Rust toolchain, builds the test
 binaries and runs the full self-test. The standard `debian/rules`
 builds with `ZT_OFFICIAL=1 ZT_NONFREE=1`. The TAP test and package upgrade
 tests need separate isolation; never run the guest script on the Builder itself.
+
+## +7 candidates — 2026-12-25 UTC
+
+```text
+dist/ubuntu-24.04.4/zerotier-one_1.16.2+instinctual7+ubuntu24.04.4_amd64.deb
+SHA-256: 034a9e388451924e99badb91e5396554a7b782c56847097352e86542e512fff2
+dist/ubuntu-26.04/zerotier-one_1.16.2+instinctual7+ubuntu26.04_amd64.deb
+SHA-256: 9e4a722e686576d6892133265f5f7bedb5acc481d51bc22e15688b547a8616b4
+```
+
+Both targets used a fresh export of Git tree
+`5e61192f7b4f0b5b2bcc82af7c78a0295d6ebc8a` before release-specific
+changelog edits. The Builder input tar had SHA-256
+`d834bf92c325b0463b91a65403113c5a023213fec97bd5a5bc46a03c39b9a8b6`.
+The archive digest identifies that file, not a promise of bit-identical
+rebuilds. Use the package hashes above to exclude preliminary builds.
+
+The full self-tests and package checks passed for both releases. A loopback
+probe reproduced the +6 worker change when trailing IP payload followed
+a valid UDP datagram. The corrected IPv4 and IPv6 fixtures cover worker
+affinity, fragment transitions and shutdown with two blocked producers.
+The bond regression uses actual loopback bindings and a synthetic leaf peer.
+It checks pending and reclaimed socket records, existing and new flows,
+XOR and balance-aware selection, and loss of the final binding.
+
+For each target, boot a **NIC-free disposable Ubuntu guest** with four
+vCPUs and the exact `zt7-disposable` kernel argument. Use the fixture layout
+in [the +5 procedure](#5-qualification-procedure) with the matching +6
+and +7 DEBs, the +7 TAP binary and guest script,
+and `concurrency: 2` with pinning off in `multicore.conf`. Both Ubuntu
+kernels (6.8.0-163 and 7.0.0-56) passed 101,376 ordered TAP round trips
+each across 128 flows, using both readers in the two-reader rounds and
+all four in the four-reader rounds. The guests
+passed +6 → +7 upgrade, identity retention, failed TAP restoration, retries,
+restart, reboot and the UDP limit checks. See each adjacent
+`.deb.qualification.log`. No non-Linux build or live bonded-WAN test was run.
+
+A separate offline rehearsal on Ubuntu 26.04 verified the supervised
+upgrade and restoration of +6 on missing confirmation, failed service
+startup and a transient package lock. That guard is **not part of the DEB**.
+Keep the previous package and console access available when upgrading
+over a ZeroTier management connection.
+
+The Ubuntu 26.04 package has also been installed on **one** four-vCPU
+trial relay. A fresh management connection and the local guard confirmed
+the running payload, unchanged identity and configuration, two TAP queues,
+two post-decode workers and full grants on all three UDP sockets. That
+transaction is complete. The local +6 backup is for manual rollback;
+there is no ongoing automatic rollback or fleet-wide deployment.
+
+## +6 candidates — 2026-12-24
+
+The archived +6 build input had SHA-256
+`e269c3e9ececb099c55fa1c8d54cbd5f709c73bbf9bbb6df27fcfd1b8b20d376`.
+The code, tests and packaging match `c8bca4327`; only documentation differed.
+
+```text
+dist/ubuntu-24.04.4/zerotier-one_1.16.2+instinctual6+ubuntu24.04.4_amd64.deb
+SHA-256: 792271a583cc1af6a68ffe8d262eb2af0f075aafae29600cbccd31634f617ade
+dist/ubuntu-26.04/zerotier-one_1.16.2+instinctual6+ubuntu26.04_amd64.deb
+SHA-256: 3e02f94c49fe1f6839b6ef4b9f32d12f4ec87c1b8195bdbf59946de1f2425ba8
+```
+
+The isolated Builder jobs passed the full self-test, including two-worker
+affinity, mixed IPv4/IPv6 fragment ordering, expected-reply bucket reuse,
+closed socket cleanup on idle/error polls, failed UDP send accounting and
+multipart netlink parsing. A separate fixture linked to the same objects
+passed 20 concurrent transition trials and shutdown with two waiting
+producers per target. Both packages passed manifest, service unit, version
+and dynamic-library checks.
+
+The +6 tests used the +5 procedure below with +5 and +6, four guest vCPUs,
+two service workers and the `zt6-disposable` marker. To reproduce them, use
+`ci/scripts/qualify-ubuntu-guest.sh` from `c8bca4327` in the guest. Both kernels
+passed upgrade, restart, reboot, identity preservation, low/high/mixed
+and read-only UDP maxima, and failed TAP restoration. Each passed 50,688
+ordered TAP round trips across two- and four-reader tests, including
+teardown during load. Tests also exercised address churn, ambiguous first
+add, withdrawal after failure, prefix selection, IPv6 ACKs and route devices.
+
+### Two-endpoint UDP comparison
+
+Separate four-vCPU guests ran both daemons in isolated network namespaces
+connected only by a veth pair, using a local moon and a synthetic ad-hoc
+IPv4 network. Each run used one version on both ends with two unpinned
+workers. Guest order was +5 then +6, repeated in a fresh VM with +6 first.
+Each version sent 100 warm-up echoes, 15,000 single-stream echoes and
+25,000 then 80,000 echoes across 64 even source ports. All used 1,316-byte
+payloads. The last five seconds targeted 16,000 packets/s each way.
+
+Each version completed 480,400 echoes with zero missing, duplicate or
+reordered payloads, no TAP drops and no UDP buffer errors. Both reached
+168.44 Mb/s of echoed payload per direction. Per-thread writes confirmed
+one active delivery worker per endpoint in +5 versus two in +6.
+
+| Guest | Version tested first | +5 p99 RTT at 16k pps | +6 p99 RTT at 16k pps |
+| --- | --- | ---: | ---: |
+| 24.04.4 | +5 | 0.738 ms | 0.779 ms |
+| 24.04.4 | +6 | 0.661 ms | 1.642 ms |
+| 26.04 | +5 | 0.525 ms | 0.606 ms |
+| 26.04 | +6 | 1.926 ms | 1.428 ms |
+
+Three of four comparisons had higher p99 latency on +6. There is no
+demonstrated throughput gain at these offered loads. Keep the release
+experimental until a longer, representative relay trial tests tail latency.
+
+The adjacent qualification logs include per-thread write counts, CPU
+ticks, p50/p99 round-trip times, TAP and UDP statistics. With no route to
+public roots, the new counters also record unsent background traffic.
+These counts are not lost application datagrams. Do not infer peak capacity,
+production latency or SRT behavior from this test.
 
 ## +5 candidates — 2026-12-24
 
@@ -118,7 +232,7 @@ Use the SHA-256 hashes above to distinguish qualified packages from
 intermediate test builds with the same changelog version. The editable
 checkout is not a clean build directory.
 
-Use `ci/scripts/qualify-ubuntu-guest.sh` only within a throwaway QEMU guest,
+Use the +5 script from `6970c50de` only within a throwaway QEMU guest,
 with no network adapter and the `zt5-disposable` kernel parameter. Start from
 an uninstalled base with systemd, six virtual CPUs, /dev/net/tun, iproute2,
 strace and the DEB dependencies. The per-guest `/test` directory contains

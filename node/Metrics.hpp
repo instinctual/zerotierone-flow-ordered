@@ -101,6 +101,12 @@ extern prometheus::simpleapi::counter_metric_t udp_recv;
 extern prometheus::simpleapi::counter_metric_t tcp_send;
 extern prometheus::simpleapi::counter_metric_t tcp_recv;
 
+#ifdef __linux__
+extern prometheus::simpleapi::counter_metric_t udp_send_failed;
+extern prometheus::simpleapi::counter_metric_t udp_send_emsgsize;
+void recordUdpSendError(int error);
+#endif
+
 // Network Metrics
 extern prometheus::simpleapi::gauge_metric_t network_num_joined;
 extern prometheus::simpleapi::gauge_family_t network_num_multicast_groups;

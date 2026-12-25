@@ -9,6 +9,7 @@
 // clang-format off
 #include <prometheus/simpleapi.h>
 #include <prometheus/histogram.h>
+#include <cerrno>
 // clang-format on
 
 namespace prometheus {
@@ -99,6 +100,29 @@ prometheus::simpleapi::counter_metric_t udp_recv { data.Add({ { "protocol", "udp
 prometheus::simpleapi::counter_metric_t udp_send { data.Add({ { "protocol", "udp" }, { "direction", "tx" } }) };
 prometheus::simpleapi::counter_metric_t tcp_send { data.Add({ { "protocol", "tcp" }, { "direction", "tx" } }) };
 prometheus::simpleapi::counter_metric_t tcp_recv { data.Add({ { "protocol", "tcp" }, { "direction", "rx" } }) };
+
+#ifdef __linux__
+// A datagram can be attempted on several sockets. Count failed system calls
+// separately from datagrams that could not be sent on any binding.
+prometheus::simpleapi::counter_metric_t udp_send_failed { "zt_udp_send_failed", "UDP datagrams not sent on any binding" };
+static prometheus::simpleapi::counter_family_t udp_send_errors { "zt_udp_send_errors", "Failed UDP sendto calls by reason" };
+static prometheus::simpleapi::counter_metric_t udp_send_eagain { udp_send_errors.Add({ { "reason", "EAGAIN" } }) };
+static prometheus::simpleapi::counter_metric_t udp_send_enobufs { udp_send_errors.Add({ { "reason", "ENOBUFS" } }) };
+static prometheus::simpleapi::counter_metric_t udp_send_eintr { udp_send_errors.Add({ { "reason", "EINTR" } }) };
+prometheus::simpleapi::counter_metric_t udp_send_emsgsize { udp_send_errors.Add({ { "reason", "EMSGSIZE" } }) };
+static prometheus::simpleapi::counter_metric_t udp_send_other { udp_send_errors.Add({ { "reason", "other" } }) };
+
+void recordUdpSendError(int error)
+{
+	switch (error) {
+		case EAGAIN: udp_send_eagain++; break; // EWOULDBLOCK on Linux
+		case ENOBUFS: udp_send_enobufs++; break;
+		case EINTR: udp_send_eintr++; break;
+		case EMSGSIZE: udp_send_emsgsize++; break;
+		default: udp_send_other++; break;
+	}
+}
+#endif
 
 // Network Metrics
 prometheus::simpleapi::gauge_metric_t network_num_joined { "zt_num_networks", "number of networks this instance is joined to" };

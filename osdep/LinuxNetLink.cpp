@@ -16,7 +16,9 @@
 
 #include "LinuxNetLink.hpp"
 
-#include <linux/if_tun.h>
+#include <chrono>
+#include <net/if.h>
+#include <poll.h>
 #include <unistd.h>
 
 #ifndef IFNAMSIZ
@@ -46,9 +48,6 @@ struct nl_adr_req {
 
 LinuxNetLink::LinuxNetLink() : _t(), _running(false), _seq(0), _interfaces(), _if_m(), _fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)), _la({ 0 })
 {
-	// set socket timeout to 1 sec so we're not permablocking recv() calls
-	_setSocketTimeout(_fd, 1);
-
 	_la.nl_family = AF_NETLINK;
 	_la.nl_pid = 0;	  // getpid()+1;
 	_la.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE | RTMGRP_NOTIFY;
@@ -57,8 +56,8 @@ LinuxNetLink::LinuxNetLink() : _t(), _running(false), _seq(0), _interfaces(), _i
 		::exit(1);
 	}
 
-	_requestIPv4Routes();
-	_requestIPv6Routes();
+	_requestRoutes(AF_INET);
+	_requestRoutes(AF_INET6);
 	_requestInterfaceList();
 
 	_running = true;
@@ -72,380 +71,195 @@ LinuxNetLink::~LinuxNetLink()
 	::close(_fd);
 }
 
-void LinuxNetLink::_setSocketTimeout(int fd, int seconds)
+bool LinuxNetLink::_request(struct nlmsghdr& req)
 {
-	struct timeval tv;
-	tv.tv_sec = seconds;
-	tv.tv_usec = 0;
-	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv)) != 0) {
-#ifdef ZT_NETLINK_TRACE
-		fprintf(stderr, "setsockopt failed: %s\n", strerror(errno));
-#endif
-	}
+	// Only _fd subscribes to multicast. Each request has its own unicast port.
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+	if (fd < 0)
+		return false;
+
+	do {
+		req.nlmsg_seq = ++_seq;
+	} while (! req.nlmsg_seq);
+
+	struct sockaddr_nl kernel = {};
+	kernel.nl_family = AF_NETLINK;
+	const ssize_t sent = sendto(fd, &req, req.nlmsg_len, MSG_DONTWAIT, (struct sockaddr*)&kernel, sizeof(kernel));
+	if (sent >= 0 && sent != req.nlmsg_len)
+		errno = EIO;
+	const bool ok = sent == req.nlmsg_len && _doRecv(fd, &req);
+	const int error = errno;
+	close(fd);
+	errno = error;
+	return ok;
 }
 
-#define ZT_NL_BUF_SIZE 16384
-int LinuxNetLink::_doRecv(int fd)
+bool LinuxNetLink::_doRecv(int fd, const struct nlmsghdr* request)
 {
-	char* buf = nullptr;
-	if (posix_memalign((void**)&buf, 16, ZT_NL_BUF_SIZE) != 0) {
-		fprintf(stderr, "malloc failed!\n");
-		::exit(1);
-	}
-	if (! buf) {
-		fprintf(stderr, "malloc failed!\n");
-		::exit(1);
-	}
-
-	char* p = NULL;
-	struct nlmsghdr* nlp;
-	int nll = 0;
-	int rtn = 0;
-	p = buf;
-
+	// An unrelated reply or signal must not restart the timeout.
+	using namespace std::chrono;
+	const auto deadline = steady_clock::now() + seconds(1);
+	alignas(struct nlmsghdr) char buf[65536];
 	for (;;) {
-		rtn = recv(fd, p, ZT_NL_BUF_SIZE - nll, 0);
-
-		if (rtn > 0) {
-			nlp = (struct nlmsghdr*)p;
-
-			if (nlp->nlmsg_type == NLMSG_ERROR && (nlp->nlmsg_flags & NLM_F_ACK) != NLM_F_ACK) {
-				struct nlmsgerr* err = (struct nlmsgerr*)NLMSG_DATA(nlp);
-				if (err->error != 0) {
-#ifdef ZT_NETLINK_TRACE
-					fprintf(stderr, "rtnetlink error: %s\n", strerror(-(err->error)));
-#endif
-				}
-				p = buf;
-				nll = 0;
-				break;
-			}
-
-			if (nlp->nlmsg_type == NLMSG_NOOP) {
-				break;
-			}
-
-			if ((nlp->nlmsg_flags & NLM_F_MULTI) == NLM_F_MULTI || (nlp->nlmsg_type == NLMSG_DONE)) {
-				if (nlp->nlmsg_type == NLMSG_DONE) {
-					_processMessage(nlp, nll);
-					p = buf;
-					nll = 0;
-					break;
-				}
-				p += rtn;
-				nll += rtn;
-			}
-
-			if (nlp->nlmsg_type == NLMSG_OVERRUN) {
-#ifdef ZT_NETLINK_TRACE
-				fprintf(stderr, "NLMSG_OVERRUN: Data lost\n");
-#endif
-				p = buf;
-				nll = 0;
-				break;
-			}
-
-			nll += rtn;
-
-			_processMessage(nlp, nll);
-
-			p = buf;
-			nll = 0;
-			break;
+		const auto remaining = duration_cast<milliseconds>(deadline - steady_clock::now()).count();
+		struct pollfd pfd = { fd, POLLIN, 0 };
+		const int ready = remaining > 0 ? poll(&pfd, 1, (int)remaining) : 0;
+		if (ready <= 0) {
+			if (ready < 0 && errno == EINTR)
+				continue;
+			if (! ready)
+				errno = ETIMEDOUT;
+			return false;
 		}
-		else {
-			break;
+
+		struct sockaddr_nl peer = {};
+		struct iovec iov = { buf, sizeof(buf) };
+		struct msghdr msg = {};
+		msg.msg_name = &peer;
+		msg.msg_namelen = sizeof(peer);
+		msg.msg_iov = &iov;
+		msg.msg_iovlen = 1;
+		const ssize_t len = recvmsg(fd, &msg, MSG_DONTWAIT);
+		if (len < 0) {
+			if (errno == EINTR || errno == EAGAIN)
+				continue;
+			return false;
 		}
+		if (! len || (msg.msg_flags & MSG_TRUNC) || msg.msg_namelen != sizeof(peer)) {
+			errno = EBADMSG;
+			return false;
+		}
+		const int result = LinuxNetLinkDetail::parseMessages((struct nlmsghdr*)buf, (unsigned int)len, peer, request, [this](struct nlmsghdr* nlp) { return _processMessage(nlp); });
+		if (result < 0)
+			errno = -result;
+		if (result)
+			return result > 0;
 	}
-
-	free(buf);
-
-	return rtn;
 }
 
 void LinuxNetLink::threadMain() throw()
 {
-	int rtn = 0;
 	while (_running) {
-		rtn = _doRecv(_fd);
-		if (rtn <= 0) {
+		if (! _doRecv(_fd, nullptr) && errno != ETIMEDOUT)
 			Thread::sleep(250);
-			continue;
-		}
 	}
 }
 
-void LinuxNetLink::_processMessage(struct nlmsghdr* nlp, int nll)
+bool LinuxNetLink::_processMessage(struct nlmsghdr* nlp)
 {
-	for (; NLMSG_OK(nlp, nll); nlp = NLMSG_NEXT(nlp, nll)) {
-		switch (nlp->nlmsg_type) {
-			case RTM_NEWLINK:
-				_linkAdded(nlp);
-				break;
-			case RTM_DELLINK:
-				_linkDeleted(nlp);
-				break;
-			case RTM_NEWADDR:
-				_ipAddressAdded(nlp);
-				break;
-			case RTM_DELADDR:
-				_ipAddressDeleted(nlp);
-				break;
-			case RTM_NEWROUTE:
-				_routeAdded(nlp);
-				break;
-			case RTM_DELROUTE:
-				_routeDeleted(nlp);
-				break;
-			default:
-				break;
-		}
+	switch (nlp->nlmsg_type) {
+		case RTM_NEWLINK:
+			return _linkAdded(nlp);
+		case RTM_DELLINK:
+			_linkDeleted(nlp);
+			break;
+		case RTM_NEWADDR:
+		case RTM_DELADDR:
+			return _ipAddressChanged(nlp);
+		case RTM_NEWROUTE:
+		case RTM_DELROUTE:
+			return _routeChanged(nlp);
 	}
+	return true;
 }
 
-void LinuxNetLink::_ipAddressAdded(struct nlmsghdr* nlp)
+bool LinuxNetLink::_ipAddressChanged(struct nlmsghdr* nlp)
 {
 #ifdef ZT_NETLINK_TRACE
 	struct ifaddrmsg* ifap = (struct ifaddrmsg*)NLMSG_DATA(nlp);
 	struct rtattr* rtap = (struct rtattr*)IFA_RTA(ifap);
 	int ifal = IFA_PAYLOAD(nlp);
+	if (ifap->ifa_family != AF_INET && ifap->ifa_family != AF_INET6)
+		return true;
+	const unsigned int addrLen = ifap->ifa_family == AF_INET ? 4 : 16;
 
-	char addr[40] = { 0 };
-	char local[40] = { 0 };
-	char label[40] = { 0 };
-	char bcast[40] = { 0 };
-
-	for (; RTA_OK(rtap, ifal); rtap = RTA_NEXT(rtap, ifal)) {
-		switch (rtap->rta_type) {
-			case IFA_ADDRESS:
-				inet_ntop(ifap->ifa_family, RTA_DATA(rtap), addr, 40);
-				break;
-			case IFA_LOCAL:
-				inet_ntop(ifap->ifa_family, RTA_DATA(rtap), local, 40);
-				break;
-			case IFA_LABEL:
-				memcpy(label, RTA_DATA(rtap), 40);
-				break;
-			case IFA_BROADCAST:
-				inet_ntop(ifap->ifa_family, RTA_DATA(rtap), bcast, 40);
-				break;
-		}
-	}
-
-	fprintf(stderr, "Added IP Address %s local: %s label: %s broadcast: %s\n", addr, local, label, bcast);
-#endif
-}
-
-void LinuxNetLink::_ipAddressDeleted(struct nlmsghdr* nlp)
-{
-#ifdef ZT_NETLINK_TRACE
-	struct ifaddrmsg* ifap = (struct ifaddrmsg*)NLMSG_DATA(nlp);
-	struct rtattr* rtap = (struct rtattr*)IFA_RTA(ifap);
-	int ifal = IFA_PAYLOAD(nlp);
-
-	char addr[40] = { 0 };
-	char local[40] = { 0 };
-	char label[40] = { 0 };
-	char bcast[40] = { 0 };
+	char addr[INET6_ADDRSTRLEN] = { 0 };
+	char local[INET6_ADDRSTRLEN] = { 0 };
+	char label[INET6_ADDRSTRLEN] = { 0 };
+	char bcast[INET6_ADDRSTRLEN] = { 0 };
 
 	for (; RTA_OK(rtap, ifal); rtap = RTA_NEXT(rtap, ifal)) {
 		switch (rtap->rta_type) {
 			case IFA_ADDRESS:
-				inet_ntop(ifap->ifa_family, RTA_DATA(rtap), addr, 40);
+				if (RTA_PAYLOAD(rtap) < addrLen)
+					return false;
+				inet_ntop(ifap->ifa_family, RTA_DATA(rtap), addr, INET6_ADDRSTRLEN);
 				break;
 			case IFA_LOCAL:
-				inet_ntop(ifap->ifa_family, RTA_DATA(rtap), local, 40);
+				if (RTA_PAYLOAD(rtap) < addrLen)
+					return false;
+				inet_ntop(ifap->ifa_family, RTA_DATA(rtap), local, INET6_ADDRSTRLEN);
 				break;
 			case IFA_LABEL:
-				memcpy(label, RTA_DATA(rtap), 40);
+				if (RTA_PAYLOAD(rtap) >= sizeof(label))
+					return false;
+				memcpy(label, RTA_DATA(rtap), RTA_PAYLOAD(rtap));
 				break;
 			case IFA_BROADCAST:
-				inet_ntop(ifap->ifa_family, RTA_DATA(rtap), bcast, 40);
+				if (RTA_PAYLOAD(rtap) < addrLen)
+					return false;
+				inet_ntop(ifap->ifa_family, RTA_DATA(rtap), bcast, INET6_ADDRSTRLEN);
 				break;
 		}
 	}
 
-	fprintf(stderr, "Removed IP Address %s local: %s label: %s broadcast: %s\n", addr, local, label, bcast);
+	if (ifal)
+		return false;
+	fprintf(stderr, "%s IP Address %s local: %s label: %s broadcast: %s\n", nlp->nlmsg_type == RTM_NEWADDR ? "Added" : "Removed", addr, local, label, bcast);
 #endif
+	return true;
 }
 
-void LinuxNetLink::_routeAdded(struct nlmsghdr* nlp)
+bool LinuxNetLink::_routeChanged(struct nlmsghdr* nlp)
 {
-	char dsts[40] = { 0 };
-	char gws[40] = { 0 };
-	char srcs[40] = { 0 };
-	char ifs[16] = { 0 };
-#ifdef ZT_NETLINK_TRACE
-	char ms[24] = { 0 };
-#endif
-
 	struct rtmsg* rtp = (struct rtmsg*)NLMSG_DATA(nlp);
 	struct rtattr* rtap = (struct rtattr*)RTM_RTA(rtp);
 	int rtl = RTM_PAYLOAD(nlp);
+	if (rtp->rtm_family != AF_INET && rtp->rtm_family != AF_INET6)
+		return true;
+	const unsigned int addrLen = rtp->rtm_family == AF_INET ? 4 : 16;
 
-	Route r;
+	Route r = {};
 	bool wecare = false;
-
 	for (; RTA_OK(rtap, rtl); rtap = RTA_NEXT(rtap, rtl)) {
 		switch (rtap->rta_type) {
 			case RTA_DST:
-				switch (rtp->rtm_family) {
-					case AF_INET:
-						inet_ntop(rtp->rtm_family, RTA_DATA(rtap), dsts, 24);
-						r.target.set(RTA_DATA(rtap), 4, 0);
-						wecare = true;
-						break;
-					case AF_INET6:
-						inet_ntop(rtp->rtm_family, RTA_DATA(rtap), dsts, 24);
-						r.target.set(RTA_DATA(rtap), 16, 0);
-						wecare = true;
-						break;
-				}
-				break;
 			case RTA_SRC:
-				switch (rtp->rtm_family) {
-					case AF_INET:
-						inet_ntop(rtp->rtm_family, RTA_DATA(rtap), srcs, 24);
-						r.src.set(RTA_DATA(rtap), 4, 0);
-						wecare = true;
-						break;
-					case AF_INET6:
-						inet_ntop(rtp->rtm_family, RTA_DATA(rtap), srcs, 24);
-						r.src.set(RTA_DATA(rtap), 16, 0);
-						wecare = true;
-						break;
-				}
+			case RTA_GATEWAY: {
+				if (RTA_PAYLOAD(rtap) < addrLen)
+					return false;
+				InetAddress& addr = rtap->rta_type == RTA_DST ? r.target : (rtap->rta_type == RTA_SRC ? r.src : r.via);
+				addr.set(RTA_DATA(rtap), addrLen, 0);
+				wecare = true;
 				break;
-			case RTA_GATEWAY:
-				switch (rtp->rtm_family) {
-					case AF_INET:
-						inet_ntop(rtp->rtm_family, RTA_DATA(rtap), gws, 24);
-						r.via.set(RTA_DATA(rtap), 4, 0);
-						wecare = true;
-						break;
-					case AF_INET6:
-						inet_ntop(rtp->rtm_family, RTA_DATA(rtap), gws, 24);
-						r.via.set(RTA_DATA(rtap), 16, 0);
-						wecare = true;
-						break;
-				}
-				break;
+			}
 			case RTA_OIF:
-				switch (rtp->rtm_family) {
-					case AF_INET:
-						r.ifidx = *((int*)RTA_DATA(rtap));
-						wecare = true;
-						break;
-					case AF_INET6:
-						r.ifidx = *((int*)RTA_DATA(rtap));
-						wecare = true;
-						break;
-				}
-				sprintf(ifs, "%d", *((int*)RTA_DATA(rtap)));
+				if (RTA_PAYLOAD(rtap) < sizeof(r.ifidx))
+					return false;
+				memcpy(&r.ifidx, RTA_DATA(rtap), sizeof(r.ifidx));
+				wecare = true;
 				break;
 		}
 	}
+	if (rtl)
+		return false;
 
 	if (wecare) {
 		Mutex::Lock rl(_routes_m);
-		_routes[r.target].insert(r);
+		if (nlp->nlmsg_type == RTM_NEWROUTE)
+			_routes[r.target].insert(r);
+		else
+			_routes[r.target].erase(r);
 	}
 
 #ifdef ZT_NETLINK_TRACE
-	sprintf(ms, "%d", rtp->rtm_dst_len);
-	fprintf(stderr, "Route Added: dst %s/%s gw %s src %s if %s\n", dsts, ms, gws, srcs, ifs);
+	char dsts[64], gws[64], srcs[64];
+	fprintf(stderr, "Route %s: dst %s/%u gw %s src %s if %d\n", nlp->nlmsg_type == RTM_NEWROUTE ? "Added" : "Deleted", r.target.toIpString(dsts), (unsigned int)rtp->rtm_dst_len, r.via.toIpString(gws), r.src.toIpString(srcs), r.ifidx);
 #endif
+	return true;
 }
 
-void LinuxNetLink::_routeDeleted(struct nlmsghdr* nlp)
-{
-	char dsts[40] = { 0 };
-	char gws[40] = { 0 };
-	char srcs[40] = { 0 };
-	char ifs[16] = { 0 };
-#ifdef ZT_NETLINK_TRACE
-	char ms[24] = { 0 };
-#endif
-
-	struct rtmsg* rtp = (struct rtmsg*)NLMSG_DATA(nlp);
-	struct rtattr* rtap = (struct rtattr*)RTM_RTA(rtp);
-	int rtl = RTM_PAYLOAD(nlp);
-
-	Route r;
-	bool wecare = false;
-
-	for (; RTA_OK(rtap, rtl); rtap = RTA_NEXT(rtap, rtl)) {
-		switch (rtap->rta_type) {
-			case RTA_DST:
-				switch (rtp->rtm_family) {
-					case AF_INET:
-						inet_ntop(rtp->rtm_family, RTA_DATA(rtap), dsts, 24);
-						r.target.set(RTA_DATA(rtap), 4, 0);
-						wecare = true;
-						break;
-					case AF_INET6:
-						inet_ntop(rtp->rtm_family, RTA_DATA(rtap), dsts, 24);
-						r.target.set(RTA_DATA(rtap), 16, 0);
-						wecare = true;
-						break;
-				}
-				break;
-			case RTA_SRC:
-				switch (rtp->rtm_family) {
-					case AF_INET:
-						inet_ntop(rtp->rtm_family, RTA_DATA(rtap), srcs, 24);
-						r.src.set(RTA_DATA(rtap), 4, 0);
-						wecare = true;
-						break;
-					case AF_INET6:
-						inet_ntop(rtp->rtm_family, RTA_DATA(rtap), srcs, 24);
-						r.src.set(RTA_DATA(rtap), 16, 0);
-						wecare = true;
-						break;
-				}
-				break;
-			case RTA_GATEWAY:
-				switch (rtp->rtm_family) {
-					case AF_INET:
-						inet_ntop(rtp->rtm_family, RTA_DATA(rtap), gws, 24);
-						r.via.set(RTA_DATA(rtap), 4, 0);
-						wecare = true;
-						break;
-					case AF_INET6:
-						inet_ntop(rtp->rtm_family, RTA_DATA(rtap), gws, 24);
-						r.via.set(RTA_DATA(rtap), 16, 0);
-						wecare = true;
-						break;
-				}
-				break;
-			case RTA_OIF:
-				switch (rtp->rtm_family) {
-					case AF_INET:
-						r.ifidx = *((int*)RTA_DATA(rtap));
-						wecare = true;
-						break;
-					case AF_INET6:
-						r.ifidx = *((int*)RTA_DATA(rtap));
-						wecare = true;
-						break;
-				}
-				sprintf(ifs, "%d", *((int*)RTA_DATA(rtap)));
-				break;
-		}
-	}
-
-	if (wecare) {
-		Mutex::Lock rl(_routes_m);
-		_routes[r.target].erase(r);
-	}
-
-#ifdef ZT_NETLINK_TRACE
-	sprintf(ms, "%d", rtp->rtm_dst_len);
-	fprintf(stderr, "Route Deleted: dst %s/%s gw %s src %s if %s\n", dsts, ms, gws, srcs, ifs);
-#endif
-}
-
-void LinuxNetLink::_linkAdded(struct nlmsghdr* nlp)
+bool LinuxNetLink::_linkAdded(struct nlmsghdr* nlp)
 {
 	unsigned char mac_bin[6] = { 0 };
 	unsigned int mtu = 0;
@@ -453,24 +267,30 @@ void LinuxNetLink::_linkAdded(struct nlmsghdr* nlp)
 
 	struct ifinfomsg* ifip = (struct ifinfomsg*)NLMSG_DATA(nlp);
 	struct rtattr* rtap = (struct rtattr*)IFLA_RTA(ifip);
-	int ifil = RTM_PAYLOAD(nlp);
+	int ifil = IFLA_PAYLOAD(nlp);
 
-	const char* ptr = (const char*)0;
 	for (; RTA_OK(rtap, ifil); rtap = RTA_NEXT(rtap, ifil)) {
 		switch (rtap->rta_type) {
 			case IFLA_ADDRESS:
-				ptr = (const char*)RTA_DATA(rtap);
-				memcpy(mac_bin, ptr, 6);
+				// Not all link types have an Ethernet address.
+				if (RTA_PAYLOAD(rtap) >= sizeof(mac_bin))
+					memcpy(mac_bin, RTA_DATA(rtap), sizeof(mac_bin));
 				break;
 			case IFLA_IFNAME:
-				ptr = (const char*)RTA_DATA(rtap);
-				memcpy(ifname, ptr, strlen(ptr));
+				if (! RTA_PAYLOAD(rtap) || RTA_PAYLOAD(rtap) > sizeof(ifname) || ((const char*)RTA_DATA(rtap))[RTA_PAYLOAD(rtap) - 1])
+					return false;
+				memcpy(ifname, RTA_DATA(rtap), RTA_PAYLOAD(rtap));
 				break;
 			case IFLA_MTU:
+				if (RTA_PAYLOAD(rtap) < sizeof(mtu))
+					return false;
 				memcpy(&mtu, RTA_DATA(rtap), sizeof(unsigned int));
 				break;
 		}
 	}
+
+	if (ifil || ! ifname[0])
+		return false;
 
 	{
 		Mutex::Lock l(_if_m);
@@ -490,218 +310,56 @@ void LinuxNetLink::_linkAdded(struct nlmsghdr* nlp)
 		memcpy(entry.mac_bin, mac_bin, 6);
 		entry.mtu = mtu;
 	}
+	return true;
 }
 
 void LinuxNetLink::_linkDeleted(struct nlmsghdr* nlp)
 {
-	unsigned int mtu = 0;
-	char ifname[40] = { 0 };
-
 	struct ifinfomsg* ifip = (struct ifinfomsg*)NLMSG_DATA(nlp);
-	struct rtattr* rtap = (struct rtattr*)IFLA_RTA(ifip);
-	int ifil = RTM_PAYLOAD(nlp);
-
-	const char* ptr = (const char*)0;
-	for (; RTA_OK(rtap, ifil); rtap = RTA_NEXT(rtap, ifil)) {
-		switch (rtap->rta_type) {
-			case IFLA_IFNAME:
-				ptr = (const char*)RTA_DATA(rtap);
-				memcpy(ifname, ptr, strlen(ptr));
-				break;
-			case IFLA_MTU:
-				memcpy(&mtu, RTA_DATA(rtap), sizeof(unsigned int));
-				break;
-		}
-	}
-
-	{
-		Mutex::Lock l(_if_m);
-		if (_interfaces.contains(ifip->ifi_index)) {
-			_interfaces.erase(ifip->ifi_index);
-		}
-	}
+	Mutex::Lock l(_if_m);
+	_interfaces.erase(ifip->ifi_index);
 }
 
-void LinuxNetLink::_requestIPv4Routes()
+void LinuxNetLink::_requestRoutes(int family)
 {
-	int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-	if (fd == -1) {
-		fprintf(stderr, "Error opening RTNETLINK socket: %s\n", strerror(errno));
-		return;
-	}
-
-	_setSocketTimeout(fd);
-
-	struct sockaddr_nl la;
-	la.nl_family = AF_NETLINK;
-	la.nl_pid = 0;	 // getpid();
-	la.nl_groups = RTMGRP_IPV4_ROUTE;
-	if (bind(fd, (struct sockaddr*)&la, sizeof(la))) {
-		fprintf(stderr, "Error binding RTNETLINK (_requestIPv4Routes #1): %s\n", strerror(errno));
-		close(fd);
-		return;
-	}
-
-	struct nl_route_req req;
-	bzero(&req, sizeof(req));
+	struct nl_route_req req = {};
 	req.nl.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
 	req.nl.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
 	req.nl.nlmsg_type = RTM_GETROUTE;
-	req.nl.nlmsg_pid = 0;
-	req.nl.nlmsg_seq = ++_seq;
-	req.rt.rtm_family = AF_INET;
+	req.rt.rtm_family = family;
 	req.rt.rtm_table = RT_TABLE_MAIN;
 
-	struct sockaddr_nl pa;
-	bzero(&pa, sizeof(pa));
-	pa.nl_family = AF_NETLINK;
-
-	struct msghdr msg;
-	bzero(&msg, sizeof(msg));
-	msg.msg_name = (void*)&pa;
-	msg.msg_namelen = sizeof(pa);
-
-	struct iovec iov;
-	bzero(&iov, sizeof(iov));
-	iov.iov_base = (void*)&req.nl;
-	iov.iov_len = req.nl.nlmsg_len;
-	msg.msg_iov = &iov;
-	msg.msg_iovlen = 1;
-
-	sendmsg(fd, &msg, 0);
-
-	_doRecv(fd);
-
-	close(fd);
-}
-
-void LinuxNetLink::_requestIPv6Routes()
-{
-	int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-	if (fd == -1) {
-		fprintf(stderr, "Error opening RTNETLINK socket: %s\n", strerror(errno));
-		return;
+	// These dumps run only during construction, before the listener starts.
+	// Don't leave a partial snapshot in the cache after a failed dump.
+	if (! _request(req.nl)) {
+		fprintf(stderr, "Error dumping RTNETLINK routes for family %d: %s\n", family, strerror(errno));
+		for (auto it = _routes.begin(); it != _routes.end();) {
+			if (it->first.ss_family == family || ! it->first)
+				it = _routes.erase(it);
+			else
+				++it;
+		}
 	}
-
-	_setSocketTimeout(fd);
-
-	struct sockaddr_nl la;
-	la.nl_family = AF_NETLINK;
-	la.nl_pid = 0;	 // getpid();
-	la.nl_groups = RTMGRP_IPV6_ROUTE;
-	if (bind(fd, (struct sockaddr*)&la, sizeof(struct sockaddr_nl))) {
-		fprintf(stderr, "Error binding RTNETLINK (_requestIPv6Routes #1): %s\n", strerror(errno));
-		close(fd);
-		return;
-	}
-
-	struct nl_route_req req;
-	bzero(&req, sizeof(req));
-	req.nl.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
-	req.nl.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
-	req.nl.nlmsg_type = RTM_GETROUTE;
-	req.nl.nlmsg_pid = 0;
-	req.nl.nlmsg_seq = ++_seq;
-	req.rt.rtm_family = AF_INET6;
-	req.rt.rtm_table = RT_TABLE_MAIN;
-
-	struct sockaddr_nl pa;
-	bzero(&pa, sizeof(pa));
-	pa.nl_family = AF_NETLINK;
-
-	struct msghdr msg;
-	bzero(&msg, sizeof(msg));
-	msg.msg_name = (void*)&pa;
-	msg.msg_namelen = sizeof(pa);
-
-	struct iovec iov;
-	bzero(&iov, sizeof(iov));
-	iov.iov_base = (void*)&req.nl;
-	iov.iov_len = req.nl.nlmsg_len;
-	msg.msg_iov = &iov;
-	msg.msg_iovlen = 1;
-
-	sendmsg(fd, &msg, 0);
-
-	_doRecv(fd);
-
-	close(fd);
 }
 
 void LinuxNetLink::_requestInterfaceList()
 {
-	int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-	if (fd == -1) {
-		fprintf(stderr, "Error opening RTNETLINK socket: %s\n", strerror(errno));
-		return;
-	}
-
-	_setSocketTimeout(fd);
-
-	struct sockaddr_nl la;
-	la.nl_family = AF_NETLINK;
-	la.nl_pid = 0;	 // getpid();
-	la.nl_groups = RTMGRP_LINK;
-	if (bind(fd, (struct sockaddr*)&la, sizeof(struct sockaddr_nl))) {
-		fprintf(stderr, "Error binding RTNETLINK (_requestInterfaceList #1): %s\n", strerror(errno));
-		close(fd);
-		return;
-	}
-
-	struct nl_if_req req;
-	bzero(&req, sizeof(req));
+	struct nl_if_req req = {};
 	req.nl.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
 	req.nl.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
 	req.nl.nlmsg_type = RTM_GETLINK;
-	req.nl.nlmsg_pid = 0;
-	req.nl.nlmsg_seq = ++_seq;
 	req.ifa.ifi_family = AF_UNSPEC;
 
-	struct sockaddr_nl pa;
-	bzero(&pa, sizeof(pa));
-	pa.nl_family = AF_NETLINK;
-
-	struct msghdr msg;
-	bzero(&msg, sizeof(msg));
-	msg.msg_name = (void*)&pa;
-	msg.msg_namelen = sizeof(pa);
-
-	struct iovec iov;
-	bzero(&iov, sizeof(iov));
-	iov.iov_base = (void*)&req.nl;
-	iov.iov_len = req.nl.nlmsg_len;
-	msg.msg_iov = &iov;
-	msg.msg_iovlen = 1;
-	sendmsg(fd, &msg, 0);
-
-	_doRecv(fd);
-
-	close(fd);
+	if (! _request(req.nl)) {
+		fprintf(stderr, "Error dumping RTNETLINK interfaces: %s\n", strerror(errno));
+		_interfaces.clear();
+	}
 }
 
 void LinuxNetLink::addRoute(const InetAddress& target, const InetAddress& via, const InetAddress& src, const char* ifaceName)
 {
 	if (! target)
 		return;
-
-	int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-	if (fd == -1) {
-		fprintf(stderr, "Error opening RTNETLINK socket: %s\n", strerror(errno));
-		return;
-	}
-
-	_setSocketTimeout(fd);
-
-	struct sockaddr_nl la;
-	bzero(&la, sizeof(la));
-	la.nl_family = AF_NETLINK;
-	la.nl_pid = 0;	 // getpid();
-
-	if (bind(fd, (struct sockaddr*)&la, sizeof(struct sockaddr_nl))) {
-		fprintf(stderr, "Error binding RTNETLINK (addRoute #1): %s\n", strerror(errno));
-		close(fd);
-		return;
-	}
 
 #ifdef ZT_NETLINK_TRACE
 	char tmp[64];
@@ -767,25 +425,25 @@ void LinuxNetLink::addRoute(const InetAddress& target, const InetAddress& via, c
 			rtap->rta_len = RTA_LENGTH(sizeof(struct in6_addr));
 			memcpy(RTA_DATA(rtap), &((struct sockaddr_in6*)&src)->sin6_addr, sizeof(struct in6_addr));
 		}
+		rtl += rtap->rta_len;
 		req.rt.rtm_src_len = src.netmaskBits();
 	}
 
 	if (ifaceName != NULL) {
-		int interface_index = _indexForInterface(ifaceName);
-		if (interface_index != -1) {
-			rtap = (struct rtattr*)(((char*)rtap) + rtap->rta_len);
-			rtap->rta_type = RTA_OIF;
-			rtap->rta_len = RTA_LENGTH(sizeof(int));
-			memcpy(RTA_DATA(rtap), &interface_index, sizeof(int));
-			rtl += rtap->rta_len;
-		}
+		const unsigned int interface_index = if_nametoindex(ifaceName);
+		if (! interface_index)
+			return;
+		rtap = (struct rtattr*)(((char*)rtap) + rtap->rta_len);
+		rtap->rta_type = RTA_OIF;
+		rtap->rta_len = RTA_LENGTH(sizeof(interface_index));
+		memcpy(RTA_DATA(rtap), &interface_index, sizeof(interface_index));
+		rtl += rtap->rta_len;
 	}
 
 	req.nl.nlmsg_len = NLMSG_LENGTH(rtl);
 	req.nl.nlmsg_flags = NLM_F_REQUEST | NLM_F_EXCL | NLM_F_CREATE | NLM_F_ACK;
 	req.nl.nlmsg_type = RTM_NEWROUTE;
 	req.nl.nlmsg_pid = 0;
-	req.nl.nlmsg_seq = ++_seq;
 	req.rt.rtm_family = target.ss_family;
 	req.rt.rtm_table = RT_TABLE_MAIN;
 	req.rt.rtm_protocol = RTPROT_STATIC;
@@ -794,50 +452,13 @@ void LinuxNetLink::addRoute(const InetAddress& target, const InetAddress& via, c
 	req.rt.rtm_dst_len = target.netmaskBits();
 	req.rt.rtm_flags = 0;
 
-	struct sockaddr_nl pa;
-	bzero(&pa, sizeof(pa));
-	pa.nl_family = AF_NETLINK;
-
-	struct msghdr msg;
-	bzero(&msg, sizeof(msg));
-	msg.msg_name = (void*)&pa;
-	msg.msg_namelen = sizeof(pa);
-
-	struct iovec iov;
-	bzero(&iov, sizeof(iov));
-	iov.iov_base = (void*)&req.nl;
-	iov.iov_len = req.nl.nlmsg_len;
-	msg.msg_iov = &iov;
-	msg.msg_iovlen = 1;
-	sendmsg(fd, &msg, 0);
-
-	_doRecv(fd);
-
-	close(fd);
+	_request(req.nl);
 }
 
 void LinuxNetLink::delRoute(const InetAddress& target, const InetAddress& via, const InetAddress& src, const char* ifaceName)
 {
 	if (! target)
 		return;
-
-	int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-	if (fd == -1) {
-		fprintf(stderr, "Error opening RTNETLINK socket: %s\n", strerror(errno));
-		return;
-	}
-
-	_setSocketTimeout(fd);
-
-	struct sockaddr_nl la;
-	la.nl_family = AF_NETLINK;
-	la.nl_pid = 0;	 // getpid();
-
-	if (bind(fd, (struct sockaddr*)&la, sizeof(struct sockaddr_nl))) {
-		fprintf(stderr, "Error binding RTNETLINK (delRoute #1): %s\n", strerror(errno));
-		close(fd);
-		return;
-	}
 
 #ifdef ZT_NETLINK_TRACE
 	char tmp[64];
@@ -886,25 +507,25 @@ void LinuxNetLink::delRoute(const InetAddress& target, const InetAddress& via, c
 			rtap->rta_len = RTA_LENGTH(sizeof(struct in6_addr));
 			memcpy(RTA_DATA(rtap), &((struct sockaddr_in6*)&src)->sin6_addr, sizeof(struct in6_addr));
 		}
+		rtl += rtap->rta_len;
 		req.rt.rtm_src_len = src.netmaskBits();
 	}
 
 	if (ifaceName != NULL) {
-		int interface_index = _indexForInterface(ifaceName);
-		if (interface_index != -1) {
-			rtap = (struct rtattr*)(((char*)rtap) + rtap->rta_len);
-			rtap->rta_type = RTA_OIF;
-			rtap->rta_len = RTA_LENGTH(sizeof(int));
-			memcpy(RTA_DATA(rtap), &interface_index, sizeof(int));
-			rtl += rtap->rta_len;
-		}
+		const unsigned int interface_index = if_nametoindex(ifaceName);
+		if (! interface_index)
+			return;
+		rtap = (struct rtattr*)(((char*)rtap) + rtap->rta_len);
+		rtap->rta_type = RTA_OIF;
+		rtap->rta_len = RTA_LENGTH(sizeof(interface_index));
+		memcpy(RTA_DATA(rtap), &interface_index, sizeof(interface_index));
+		rtl += rtap->rta_len;
 	}
 
 	req.nl.nlmsg_len = NLMSG_LENGTH(rtl);
-	req.nl.nlmsg_flags = NLM_F_REQUEST;
+	req.nl.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
 	req.nl.nlmsg_type = RTM_DELROUTE;
 	req.nl.nlmsg_pid = 0;
-	req.nl.nlmsg_seq = ++_seq;
 	req.rt.rtm_family = target.ss_family;
 	req.rt.rtm_table = RT_TABLE_MAIN;
 	req.rt.rtm_protocol = RTPROT_STATIC;
@@ -913,186 +534,35 @@ void LinuxNetLink::delRoute(const InetAddress& target, const InetAddress& via, c
 	req.rt.rtm_dst_len = target.netmaskBits();
 	req.rt.rtm_flags = 0;
 
-	struct sockaddr_nl pa;
-	bzero(&pa, sizeof(pa));
-	pa.nl_family = AF_NETLINK;
-
-	struct msghdr msg;
-	bzero(&msg, sizeof(msg));
-	msg.msg_name = (void*)&pa;
-	msg.msg_namelen = sizeof(pa);
-
-	struct iovec iov;
-	bzero(&iov, sizeof(iov));
-	iov.iov_base = (void*)&req.nl;
-	iov.iov_len = req.nl.nlmsg_len;
-	msg.msg_iov = &iov;
-	msg.msg_iovlen = 1;
-	sendmsg(fd, &msg, 0);
-
-	_doRecv(fd);
-
-	close(fd);
+	_request(req.nl);
 }
 
-void LinuxNetLink::addAddress(const InetAddress& addr, const char* iface)
+bool LinuxNetLink::addAddress(const InetAddress& addr, const char* iface)
 {
-	int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-	if (fd == -1) {
-		fprintf(stderr, "Error opening RTNETLINK socket: %s\n", strerror(errno));
-		return;
+	return _changeAddress(addr, iface, true);
+}
+
+bool LinuxNetLink::removeAddress(const InetAddress& addr, const char* iface)
+{
+	return _changeAddress(addr, iface, false);
+}
+
+bool LinuxNetLink::_changeAddress(const InetAddress& addr, const char* iface, bool add)
+{
+	if (! iface || ! *iface || strnlen(iface, IFNAMSIZ) == IFNAMSIZ || ! addr.netmaskBitsValid()) {
+		errno = EINVAL;
+		return false;
 	}
 
-	_setSocketTimeout(fd);
-
-	struct sockaddr_nl la;
-	memset(&la, 0, sizeof(la));
-	la.nl_family = AF_NETLINK;
-	la.nl_pid = 0;	 // getpid();
-	if (addr.isV4()) {
-		la.nl_groups = RTMGRP_IPV4_IFADDR;
-	}
-	else {
-		la.nl_groups = RTMGRP_IPV6_IFADDR;
-	}
-
-	if (bind(fd, (struct sockaddr*)&la, sizeof(struct sockaddr_nl))) {
-		fprintf(stderr, "Error binding RTNETLINK (addAddress #1): %s\n", strerror(errno));
-		close(fd);
-		return;
-	}
+	// The asynchronous link cache can lag creation, rename or deletion.
+	const unsigned int interface_index = if_nametoindex(iface);
+	if (! interface_index)
+		return false;
 
 #ifdef ZT_NETLINK_TRACE
 	char tmp[128];
-	fprintf(stderr, "Adding IP address %s to interface %s\n", addr.toString(tmp), iface);
+	fprintf(stderr, "%s IP address %s on interface %s\n", add ? "Adding" : "Removing", addr.toString(tmp), iface);
 #endif
-
-	int interface_index = _indexForInterface(iface);
-	for (int reps = 0; interface_index == -1 && reps < 10; ++reps) {
-		Thread::sleep(100);
-		interface_index = _indexForInterface(iface);
-	}
-
-	if (interface_index == -1) {
-		fprintf(stderr, "Unable to find index for interface %s\n", iface);
-		close(fd);
-		return;
-	}
-
-	int rtl = sizeof(struct ifaddrmsg);
-	struct nl_adr_req req;
-	bzero(&req, sizeof(struct nl_adr_req));
-
-	struct rtattr* rtap = (struct rtattr*)req.buf;
-	;
-	if (addr.isV4()) {
-		struct sockaddr_in* addr_v4 = (struct sockaddr_in*)&addr;
-		rtap->rta_type = IFA_ADDRESS;
-		rtap->rta_len = RTA_LENGTH(sizeof(struct in_addr));
-		memcpy(RTA_DATA(rtap), &addr_v4->sin_addr, sizeof(struct in_addr));
-		rtl += rtap->rta_len;
-
-		rtap = (struct rtattr*)(((char*)rtap) + rtap->rta_len);
-		rtap->rta_type = IFA_LOCAL;
-		rtap->rta_len = RTA_LENGTH(sizeof(struct in_addr));
-		memcpy(RTA_DATA(rtap), &addr_v4->sin_addr, sizeof(struct in_addr));
-		rtl += rtap->rta_len;
-
-		InetAddress broadcast = addr.broadcast();
-		if (broadcast) {
-			rtap = (struct rtattr*)(((char*)rtap) + rtap->rta_len);
-			struct sockaddr_in* bcast = (struct sockaddr_in*)&broadcast;
-			rtap->rta_type = IFA_BROADCAST;
-			rtap->rta_len = RTA_LENGTH(sizeof(struct in_addr));
-			memcpy(RTA_DATA(rtap), &bcast->sin_addr, sizeof(struct in_addr));
-			rtl += rtap->rta_len;
-		}
-	}
-	else {	 // V6
-		rtap->rta_type = IFA_ADDRESS;
-		struct sockaddr_in6* addr_v6 = (struct sockaddr_in6*)&addr;
-		rtap->rta_len = RTA_LENGTH(sizeof(struct in6_addr));
-		memcpy(RTA_DATA(rtap), &addr_v6->sin6_addr, sizeof(struct in6_addr));
-		rtl += rtap->rta_len;
-	}
-
-	if (iface) {
-		rtap = (struct rtattr*)(((char*)rtap) + rtap->rta_len);
-		rtap->rta_type = IFA_LABEL;
-		rtap->rta_len = RTA_LENGTH(strlen(iface));
-		memcpy(RTA_DATA(rtap), iface, strlen(iface));
-		rtl += rtap->rta_len;
-	}
-
-	req.nl.nlmsg_len = NLMSG_LENGTH(rtl);
-	req.nl.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL;
-	req.nl.nlmsg_type = RTM_NEWADDR;
-	req.nl.nlmsg_pid = 0;
-	req.nl.nlmsg_seq = ++_seq;
-	req.ifa.ifa_family = addr.ss_family;
-	req.ifa.ifa_prefixlen = addr.port();
-	req.ifa.ifa_flags = IFA_F_PERMANENT;
-	req.ifa.ifa_scope = 0;
-	req.ifa.ifa_index = interface_index;
-
-	struct sockaddr_nl pa;
-	bzero(&pa, sizeof(sockaddr_nl));
-	pa.nl_family = AF_NETLINK;
-
-	struct msghdr msg;
-	bzero(&msg, sizeof(msg));
-	msg.msg_name = (void*)&pa;
-	msg.msg_namelen = sizeof(pa);
-
-	struct iovec iov;
-	iov.iov_base = (void*)&req.nl;
-	iov.iov_len = req.nl.nlmsg_len;
-	msg.msg_iov = &iov;
-	msg.msg_iovlen = 1;
-	sendmsg(fd, &msg, 0);
-
-	_doRecv(fd);
-
-	close(fd);
-}
-
-void LinuxNetLink::removeAddress(const InetAddress& addr, const char* iface)
-{
-	int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-	if (fd == -1) {
-		fprintf(stderr, "Error opening RTNETLINK socket: %s\n", strerror(errno));
-		return;
-	}
-
-	_setSocketTimeout(fd);
-
-	struct sockaddr_nl la;
-	la.nl_family = AF_NETLINK;
-	la.nl_pid = 0;	 // getpid();
-	if (addr.isV4()) {
-		la.nl_groups = RTMGRP_IPV4_IFADDR;
-	}
-	else {
-		la.nl_groups = RTMGRP_IPV6_IFADDR;
-	}
-	if (bind(fd, (struct sockaddr*)&la, sizeof(struct sockaddr_nl))) {
-		fprintf(stderr, "Error binding RTNETLINK (removeAddress #1): %s\n", strerror(errno));
-		close(fd);
-		return;
-	}
-
-#ifdef ZT_NETLINK_TRACE
-	char tmp[128];
-	fprintf(stderr, "Removing IP address %s from interface %s\n", addr.toString(tmp), iface);
-#endif
-
-	int interface_index = _indexForInterface(iface);
-
-	if (interface_index == -1) {
-		fprintf(stderr, "Unable to find index for interface %s\n", iface);
-		close(fd);
-		return;
-	}
 
 	int rtl = sizeof(struct ifaddrmsg);
 	struct nl_adr_req req;
@@ -1130,44 +600,22 @@ void LinuxNetLink::removeAddress(const InetAddress& addr, const char* iface)
 		rtl += rtap->rta_len;
 	}
 
-	if (iface) {
-		rtap = (struct rtattr*)(((char*)rtap) + rtap->rta_len);
-		rtap->rta_type = IFA_LABEL;
-		rtap->rta_len = RTA_LENGTH(strlen(iface));
-		memcpy(RTA_DATA(rtap), iface, strlen(iface));
-		rtl += rtap->rta_len;
-	}
+	rtap = (struct rtattr*)(((char*)rtap) + rtap->rta_len);
+	rtap->rta_type = IFA_LABEL;
+	rtap->rta_len = RTA_LENGTH(strlen(iface) + 1);
+	memcpy(RTA_DATA(rtap), iface, strlen(iface) + 1);
+	rtl += RTA_ALIGN(rtap->rta_len);
 
 	req.nl.nlmsg_len = NLMSG_LENGTH(rtl);
-	req.nl.nlmsg_flags = NLM_F_REQUEST;
-	req.nl.nlmsg_type = RTM_DELADDR;
-	req.nl.nlmsg_pid = 0;
-	req.nl.nlmsg_seq = ++_seq;
+	req.nl.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | (add ? NLM_F_CREATE | NLM_F_EXCL : 0);
+	req.nl.nlmsg_type = add ? RTM_NEWADDR : RTM_DELADDR;
 	req.ifa.ifa_family = addr.ss_family;
 	req.ifa.ifa_prefixlen = addr.port();
 	req.ifa.ifa_flags = IFA_F_PERMANENT;
 	req.ifa.ifa_scope = 0;
 	req.ifa.ifa_index = interface_index;
 
-	struct sockaddr_nl pa;
-	bzero(&pa, sizeof(sockaddr_nl));
-	pa.nl_family = AF_NETLINK;
-
-	struct msghdr msg;
-	bzero(&msg, sizeof(msg));
-	msg.msg_name = (void*)&pa;
-	msg.msg_namelen = sizeof(pa);
-
-	struct iovec iov;
-	iov.iov_base = (void*)&req.nl;
-	iov.iov_len = req.nl.nlmsg_len;
-	msg.msg_iov = &iov;
-	msg.msg_iovlen = 1;
-	sendmsg(fd, &msg, 0);
-
-	_doRecv(fd);
-
-	close(fd);
+	return _request(req.nl);
 }
 
 bool LinuxNetLink::routeIsSet(const InetAddress& target, const InetAddress& via, const InetAddress& src, const char* ifname)
@@ -1188,22 +636,6 @@ bool LinuxNetLink::routeIsSet(const InetAddress& target, const InetAddress& via,
 		}
 	}
 	return false;
-}
-
-int LinuxNetLink::_indexForInterface(const char* iface)
-{
-	Mutex::Lock l(_if_m);
-	int interface_index = -1;
-	Hashtable<int, iface_entry>::Iterator iter(_interfaces);
-	int* k = NULL;
-	iface_entry* v = NULL;
-	while (iter.next(k, v)) {
-		if (strcmp(iface, v->ifacename) == 0) {
-			interface_index = v->index;
-			break;
-		}
-	}
-	return interface_index;
 }
 
 }	// namespace ZeroTier

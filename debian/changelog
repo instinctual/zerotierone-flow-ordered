@@ -1,3 +1,24 @@
+zerotier-one (1.16.2+instinctual7) unstable; urgency=medium
+
+  * Keep UDP datagrams with trailing IP payload on the same Linux
+    delivery worker. Reject lengths outside the enclosing IP packet.
+  * Resolve bond interface and port together from a current UDP binding.
+    Rebuild path selection and forget affected flow assignments when
+    a path is withdrawn.
+  * Extend flow-ordering tests and verify every configured TAP reader
+    in a disposable guest when upgrading from +6.
+
+ -- Instinctual Engineering <engineering@instinctual.com>  Fri, 25 Dec 2026 05:00:00 +0000
+
+zerotier-one (1.16.2+instinctual6) unstable; urgency=medium
+
+  * Distribute unbonded Linux delivery across workers by inner flow.
+  * Synchronize clock and reply tracking, reclaim closed sockets on
+    idle polls and report failed Linux UDP transmissions.
+  * Handle multipart Linux netlink dumps and verify managed IP updates.
+
+ -- Instinctual Engineering <engineering@instinctual.com>  Thu, 24 Dec 2026 18:15:00 -0800
+
 zerotier-one (1.16.2+instinctual5) unstable; urgency=medium
 
   * Keep Linux TAP flows on stable queues across reply traffic. Harden TAP

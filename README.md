@@ -2,8 +2,14 @@
 
 This fork targets ordered delivery at the Linux TAP interface for
 bidirectional UDP traffic. It is based on upstream ZeroTier One 1.16.2.
-The current Debian candidate is `1.16.2+instinctual5+ubuntu<release>`;
-`zerotier-one -v` still reports `1.16.2`.
+The current Debian candidate is `1.16.2+instinctual7+ubuntu<release>`.
+Check the installed revision with `dpkg-query -W zerotier-one`;
+`zerotier-one -v` still reports the upstream version, `1.16.2`.
+
+Both Ubuntu packages passed isolated upgrade tests. One four-vCPU
+Ubuntu 26.04 video relay is running +7 with +6 available for rollback.
+See the [relay trials](LATENCY-TRIALS.md) for measured throughput, CPU use
+and the difference between frame delivery and network round-trip time.
 
 ## What's different in this fork
 
@@ -12,19 +18,29 @@ enter Linux through a separate descriptor so they do not steer all flows
 back to queue zero. This addresses ordering at the TAP boundary, not packet
 reordering elsewhere on a network.
 
+Revision 6 steers incoming unbonded TCP and UDP flows across post-decode
+workers. It also adds UDP failure counters, reclaims closed sockets on idle
+polls and retries failed managed-address changes. Revision 7 keeps a UDP
+flow on the same worker when the IP payload contains trailing bytes beyond
+the UDP length. It also checks that a UDP binding is still live before a
+bond uses it and clears stale flow assignments when paths disappear.
+Physical reception and decoding remain on the service thread.
+
 The daemon requests 4 MiB receive and 2 MiB send buffers on physical UDP
 sockets. Each Linux startup raises only lower host-wide `net.core.rmem_max`
 and `net.core.wmem_max` values. It leaves higher ceilings and both defaults
 alone. The startup log reports minimum grants across sockets and warns if
 Linux caps them. These settings do not depend on multicore mode.
 
-For a six-logical-CPU test host, start with these `local.conf` settings:
+For a four-vCPU relay, start with these `local.conf` settings. Merge them
+into existing settings. Restarting the service interrupts traffic over the
+TAP, including any management connection using it.
 
 ```json
 {
   "settings": {
     "multicoreEnabled": true,
-    "concurrency": 4,
+    "concurrency": 2,
     "cpuPinningEnabled": false
   }
 }
