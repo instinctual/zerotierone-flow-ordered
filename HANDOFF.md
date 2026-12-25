@@ -6,6 +6,11 @@ source commit is `d272faec3769e193e2e4b8ba0e0d9ee2074f57fc`. The matching
 or the package checksums below, not a bare `1.16.2` ref: this fork's branch
 and the upstream tag have the same name.
 
+[PR #2](https://github.com/instinctual/zerotierone-flow-ordered/pull/2)
+merged both revisions into `1.16.2` as `cd32169c2`. Only documentation
+differs between the qualified +7 source and that merge. Use the source
+commit above to reproduce the build inputs.
+
 Start a four-vCPU relay with two workers and CPU pinning off. The
 [relay trials](LATENCY-TRIALS.md) distinguish complete-frame delivery,
 live TAP counters, and network RTT. None measures display latency.
@@ -102,6 +107,30 @@ changelog edits. The Builder input tar had SHA-256
 `d834bf92c325b0463b91a65403113c5a023213fec97bd5a5bc46a03c39b9a8b6`.
 The archive digest identifies that file, not a promise of bit-identical
 rebuilds. Use the package hashes above to exclude preliminary builds.
+
+### Verify the installed build
+
+The hashes above cover the complete DEBs. For an installed +7 daemon,
+use the **executable** hashes below instead:
+
+```sh
+dpkg-query -W zerotier-one
+sha256sum /usr/sbin/zerotier-one
+```
+
+| Ubuntu amd64 target | SHA-256 of `/usr/sbin/zerotier-one` inside the qualified DEB |
+| --- | --- |
+| 24.04.4 | `c3921d278352fe0e4c3071e1f4fa25c3be99d4cff76440e61bc68b691b450419` |
+| 26.04 | `a9aa93e44fac9dc9bc5b9bc6ebe9eaa3798e30df14b42d23e4eaa46803c6d685` |
+
+The file on disk can differ from the running process after an upgrade.
+For an active service, check `systemctl show -p MainPID --value zerotier-one`.
+If the PID is greater than 1, hash `/proc/<PID>/exe` with sufficient
+permissions and confirm the PID stayed the same. Both executable hashes
+should match the same row. A mismatch is a reason to investigate before
+restarting a relay that carries its own management connection.
+
+### Qualification and rollback
 
 The full self-tests and package checks passed for both releases. A loopback
 probe reproduced the +6 worker change when trailing IP payload followed
