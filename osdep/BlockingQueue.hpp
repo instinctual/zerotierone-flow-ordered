@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <queue>
+#include <utility>
 #include <vector>
 
 namespace ZeroTier {
@@ -39,15 +40,12 @@ template <class T> class BlockingQueue {
 	inline void postLimit(T t, const unsigned long limit)
 	{
 		std::unique_lock<std::mutex> lock(m);
-		for (;;) {
-			if (q.size() < limit) {
-				q.push(t);
-				c.notify_one();
-				break;
-			}
-			if (! r)
-				break;
+		while (r && q.size() >= limit) {
 			gc.wait(lock);
+		}
+		if (r) {
+			q.push(std::move(t));
+			c.notify_one();
 		}
 	}
 
@@ -71,7 +69,7 @@ template <class T> class BlockingQueue {
 				return false;
 			}
 		}
-		value = q.front();
+		value = std::move(q.front());
 		q.pop();
 		gc.notify_all();
 		return true;

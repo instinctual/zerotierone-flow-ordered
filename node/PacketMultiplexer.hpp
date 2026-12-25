@@ -12,46 +12,50 @@
 #include "../osdep/BlockingQueue.hpp"
 #include "MAC.hpp"
 #include "Mutex.hpp"
+#include "Network.hpp"
 #include "RuntimeEnvironment.hpp"
 
+#include <atomic>
+#include <memory>
 #include <thread>
 #include <vector>
 
 namespace ZeroTier {
 
-struct PacketRecord {
-	void* tPtr;
-	uint64_t nwid;
-	void** nuptr;
-	uint64_t source;
-	uint64_t dest;
-	unsigned int etherType;
-	unsigned int vlanId;
-	uint8_t data[ZT_MAX_MTU];
-	unsigned int len;
-	unsigned int flowId;
-};
-
 class PacketMultiplexer {
   public:
-	const RuntimeEnvironment* RR;
-
 	PacketMultiplexer(const RuntimeEnvironment* renv);
+	~PacketMultiplexer();
 
 	void setUpPostDecodeReceiveThreads(unsigned int concurrency, bool cpuPinningEnabled);
+	void stop();
 
-	void putFrame(void* tPtr, uint64_t nwid, void** nuptr, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, unsigned int flowId);
+	void putFrame(void* tPtr, const SharedPtr<Network>& network, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, unsigned int flowId);
 
-	std::vector<BlockingQueue<PacketRecord*>*> _rxPacketQueues;
+  private:
+	struct PacketRecord {
+		void* tPtr;
+		SharedPtr<Network> network;
+		uint64_t source;
+		uint64_t dest;
+		unsigned int etherType;
+		unsigned int vlanId;
+		uint8_t data[ZT_MAX_MTU];
+		unsigned int len;
+	};
+	typedef std::unique_ptr<PacketRecord> PacketPtr;
+	typedef BlockingQueue<PacketPtr> PacketQueue;
+	enum Mode { DIRECT, QUEUED, STOPPED };
 
-	unsigned int _concurrency = 0;
-	// pool
-	std::vector<PacketRecord*> _rxPacketVector;
-	std::vector<std::thread> _rxPacketThreads;
-	Mutex _rxPacketVector_m, _rxPacketThreads_m;
+	void stopWorkers();
 
+	const RuntimeEnvironment* const RR;
+	std::atomic<Mode> _mode { DIRECT };
+	Mutex _lifecycle_m;
+	std::vector<std::shared_ptr<PacketQueue> > _rxPacketQueues;
 	std::vector<std::thread> _rxThreads;
-	bool _enabled = false;
+	Mutex _pool_m;
+	std::vector<PacketPtr> _pool;
 };
 
 }	// namespace ZeroTier

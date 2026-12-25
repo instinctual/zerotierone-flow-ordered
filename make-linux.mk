@@ -429,6 +429,10 @@ selftest:	$(CORE_OBJS) $(ONE_OBJS) selftest.o
 
 zerotier-selftest: selftest
 
+# Run only in a fresh network namespace or the disposable Ubuntu test VM.
+zerotier-tap-test: ci/scripts/test-linux-tap.cpp $(CORE_OBJS) $(ONE_OBJS)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(CORE_OBJS) $(ONE_OBJS) $(LDLIBS)
+
 manpages:	FORCE
 	cd doc ; ./build.sh
 
@@ -446,6 +450,7 @@ endif
 ext/${OTEL_INSTALL_DIR}/include/opentelemetry/version.h: otel
 
 clean: FORCE
+	rm -f zerotier-tap-test
 	rm -rf *.a *.so *.o node/*.o nonfree/controller/*.o osdep/*.o service/*.o ext/http-parser/*.o ext/miniupnpc/*.o ext/libnatpmp/*.o $(CORE_OBJS) $(ONE_OBJS) zerotier-one zerotier-idtool zerotier-cli zerotier-selftest build-* ZeroTierOneInstaller-* *.deb *.rpm .depend debian/files debian/zerotier-one*.debhelper debian/zerotier-one.substvars debian/*.log debian/zerotier-one doc/node_modules ext/misc/*.o debian/.debhelper debian/debhelper-build-stamp docker/zerotier-one rustybits/target ext/opentelemetry-cpp-${OTEL_VERSION}/localinstall ext/opentelemetry-cpp-${OTEL_VERSION}/build
 
 distclean:	clean
@@ -553,7 +558,12 @@ echo_flags:
 
 debian: echo_flags
 	@echo "building deb package"
-	debuild --no-lintian -I -i -us -uc -nc -b
+	@profile=; \
+	if dpkg --compare-versions "$$(rustc --version 2>/dev/null | cut -d' ' -f2)" ge 1.88 && \
+	   dpkg --compare-versions "$$(cargo --version 2>/dev/null | cut -d' ' -f2)" ge 1.88; then \
+		profile=-Ppkg.zerotier-one.external-rust; \
+	fi; \
+	debuild --no-lintian -I -i -us -uc -nc -b $$profile
 	# debuild --no-lintian -b -uc -us
 
 # debian:	FORCE

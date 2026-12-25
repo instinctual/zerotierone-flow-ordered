@@ -1458,12 +1458,13 @@ static unsigned long phyTestTcpByteCount = 0;
 static unsigned long phyTestTcpConnectSuccessCount = 0;
 static unsigned long phyTestTcpConnectFailCount = 0;
 static unsigned long phyTestTcpAcceptCount = 0;
-struct TestPhyHandlers;
-static Phy<TestPhyHandlers*>* testPhyInstance = (Phy<TestPhyHandlers*>*)0;
 struct TestPhyHandlers {
+	Phy<TestPhyHandlers*>* phy;
+
 	inline void phyOnDatagram(PhySocket* sock, void** uptr, const struct sockaddr* localAddr, const struct sockaddr* from, void* data, unsigned long len)
 	{
-		++phyTestUdpPacketCount;
+		if (*uptr && (len == ZT_TEST_PHY_UDP_PACKET_SIZE) && ! memcmp(data, *uptr, len))
+			++phyTestUdpPacketCount;
 	}
 
 	inline void phyOnTcpConnect(PhySocket* sock, void** uptr, bool success)
@@ -1480,7 +1481,7 @@ struct TestPhyHandlers {
 	{
 		++phyTestTcpAcceptCount;
 		*uptrN = new std::string(ZT_TEST_PHY_TCP_MESSAGE_SIZE, (char)0xff);
-		testPhyInstance->setNotifyWritable(sockN, true);
+		phy->setNotifyWritable(sockN, true);
 	}
 
 	inline void phyOnTcpClose(PhySocket* sock, void** uptr)
@@ -1497,12 +1498,13 @@ struct TestPhyHandlers {
 	{
 		std::string* testMessage = (std::string*)*uptr;
 		if ((testMessage) && (testMessage->length() > 0)) {
-			long sent = testPhyInstance->streamSend(sock, (const void*)testMessage->data(), (unsigned long)testMessage->length(), true);
-			if (sent > 0)
-				testMessage->erase(0, sent);
+			long sent = phy->streamSend(sock, (const void*)testMessage->data(), (unsigned long)testMessage->length(), true);
+			if (sent <= 0)
+				return; // A fatal send error already closed the socket and freed testMessage.
+			testMessage->erase(0, sent);
 		}
 		if ((! testMessage) || (! testMessage->length())) {
-			testPhyInstance->close(sock, true);
+			phy->close(sock, true);
 		}
 	}
 
@@ -1525,6 +1527,113 @@ struct TestPhyHandlers {
 	{
 	}
 };
+
+static bool checkPhyUdpGrant(ZT_PHY_SOCKFD_TYPE fd, ZT_PHY_SOCKFD_TYPE reference, int option)
+{
+	int expected = 0, actual = 0;
+	socklen_t expectedLen = sizeof(expected), actualLen = sizeof(actual);
+	std::cout << ((option == SO_RCVBUF) ? "SO_RCVBUF=" : "SO_SNDBUF=");
+	if ((::getsockopt(reference, SOL_SOCKET, option, (char*)&expected, &expectedLen) != 0) || (expectedLen != sizeof(expected)) ||
+		(::getsockopt(fd, SOL_SOCKET, option, (char*)&actual, &actualLen) != 0) || (actualLen != sizeof(actual))) {
+		std::cout << "FAILED (getsockopt)." << std::endl;
+		return false;
+	}
+	std::cout << actual << " ";
+	if (actual != expected) {
+		std::cout << "FAILED (expected " << expected << ")." << std::endl;
+		return false;
+	}
+	return true;
+}
+
+static bool testPhyUdpBuffers(Phy<TestPhyHandlers*>& phy, struct sockaddr_in addr)
+{
+	addr.sin_port = 0;
+	const struct sockaddr* local = (const struct sockaddr*)&addr;
+	struct BindCase {
+		const char* name;
+		enum { SPLIT, SHARED, DEFAULTS } mode;
+		int receive;
+		int send;
+	};
+	const BindCase cases[] = {
+		{ "split", BindCase::SPLIT, 131072, 65536 },
+		{ "receive only", BindCase::SPLIT, 65536, 0 },
+		{ "send only", BindCase::SPLIT, 0, 131072 },
+		{ "both zero", BindCase::SPLIT, 0, 0 },
+		{ "legacy", BindCase::SHARED, 65536, 65536 },
+		{ "default", BindCase::DEFAULTS, 0, 0 }
+	};
+	for (const BindCase& test : cases) {
+		std::cout << "[phy] Testing UDP buffer grants (" << test.name << ")... ";
+		PhySocket* sock;
+		if (test.mode == BindCase::DEFAULTS)
+			sock = phy.udpBind(local);
+		else if (test.mode == BindCase::SHARED)
+			sock = phy.udpBind(local, nullptr, test.receive);
+		else
+			sock = phy.udpBind(local, nullptr, test.receive, test.send);
+		if (! sock) {
+			std::cout << "FAILED (udpBind)." << std::endl;
+			return false;
+		}
+
+		// A fresh native socket accounts for OS defaults, silent caps and Linux's
+		// buffer doubling without assuming a particular host configuration.
+		ZT_PHY_SOCKFD_TYPE reference = ::socket(AF_INET, SOCK_DGRAM, 0);
+		if (! ZT_PHY_SOCKFD_VALID(reference)) {
+			std::cout << "FAILED (reference socket)." << std::endl;
+			return false;
+		}
+		const int options[] = { SO_RCVBUF, SO_SNDBUF };
+		for (int option : options) {
+			const int requested = (option == SO_RCVBUF) ? test.receive : test.send;
+			if (requested && (::setsockopt(reference, SOL_SOCKET, option, (const char*)&requested, sizeof(requested)) != 0)) {
+				// For a rejected 128 KiB request, Phy can retry at its 64 KiB floor.
+				const int minimum = 65536;
+				if ((requested == minimum) || (::setsockopt(reference, SOL_SOCKET, option, (const char*)&minimum, sizeof(minimum)) != 0))
+					std::cout << ((option == SO_RCVBUF) ? "(native receive request rejected) " : "(native send request rejected) ");
+			}
+		}
+		const bool bound = ::bind(reference, local, sizeof(addr)) == 0;
+		const ZT_PHY_SOCKFD_TYPE fd = phy.getDescriptor(sock);
+		const bool match = bound && checkPhyUdpGrant(fd, reference, SO_RCVBUF) && checkPhyUdpGrant(fd, reference, SO_SNDBUF);
+		ZT_PHY_CLOSE_SOCKET(reference);
+		phy.close(sock);
+		if (! bound)
+			std::cout << "FAILED (reference bind)." << std::endl;
+		if (! match)
+			return false;
+		std::cout << "OK" << std::endl;
+	}
+	return true;
+}
+
+#ifdef __UNIX_LIKE__
+static bool testPhyHighFd(Phy<TestPhyHandlers*>& phy, PhySocket* sock)
+{
+	std::cout << "[phy] Testing wrapSocket at or above FD_SETSIZE... ";
+	// Duplicate just one descriptor without exhausting or changing the process limit.
+	const int fd = ::fcntl(phy.getDescriptor(sock), F_DUPFD, FD_SETSIZE);
+	if (fd < 0) {
+		if ((errno == EINVAL) || (errno == EMFILE)) {
+			std::cout << "SKIPPED (descriptor limit)." << std::endl;
+			return true;
+		}
+		std::cout << "FAILED (F_DUPFD)." << std::endl;
+		return false;
+	}
+	const unsigned long count = phy.count();
+	const bool rejected = ! phy.wrapSocket(fd) && (phy.count() == count);
+	if ((::close(fd) != 0) || ! rejected) {
+		std::cout << "FAILED (expected rejection without taking ownership)." << std::endl;
+		return false;
+	}
+	std::cout << "OK" << std::endl;
+	return true;
+}
+#endif
+
 static int testPhy()
 {
 	char udpTestPayload[ZT_TEST_PHY_UDP_PACKET_SIZE];
@@ -1533,29 +1642,34 @@ static int testPhy()
 	struct sockaddr_in bindaddr;
 	memset(&bindaddr, 0, sizeof(bindaddr));
 	bindaddr.sin_family = AF_INET;
-	bindaddr.sin_port = Utils::hton((uint16_t)60002);
 	bindaddr.sin_addr.s_addr = Utils::hton((uint32_t)0x7f000001);
-	struct sockaddr_in invalidAddr;
-	memset(&bindaddr, 0, sizeof(bindaddr));
-	bindaddr.sin_family = AF_INET;
-	bindaddr.sin_port = Utils::hton((uint16_t)60004);
-	bindaddr.sin_addr.s_addr = Utils::hton((uint32_t)0x7f000001);
+	const struct sockaddr_in invalidAddr = bindaddr;   // port zero cannot have a listener
+	struct sockaddr_in tcpAddr = bindaddr;
 
 	std::cout << "[phy] Creating phy endpoint..." << std::endl;
 	TestPhyHandlers testPhyHandlers;
-	testPhyInstance = new Phy<TestPhyHandlers*>(&testPhyHandlers, false, true);
+	Phy<TestPhyHandlers*> phy(&testPhyHandlers, false, true);
+	testPhyHandlers.phy = &phy;
+	if (! testPhyUdpBuffers(phy, bindaddr))
+		return -1;
 
-	std::cout << "[phy] Binding UDP listen socket to 127.0.0.1/60002... ";
-	PhySocket* udpListenSock = testPhyInstance->udpBind((const struct sockaddr*)&bindaddr, (void*)0, 262144, 131072);
-	if (! udpListenSock) {
+	std::cout << "[phy] Binding ephemeral UDP loopback socket... ";
+	PhySocket* udpListenSock = phy.udpBind((const struct sockaddr*)&bindaddr, udpTestPayload, 262144, 131072);
+	socklen_t addrLen = sizeof(bindaddr);
+	if (! udpListenSock || getsockname(phy.getDescriptor(udpListenSock), (struct sockaddr*)&bindaddr, &addrLen) != 0) {
 		std::cout << "FAILED." << std::endl;
 		return -1;
 	}
 	std::cout << "OK" << std::endl;
+#ifdef __UNIX_LIKE__
+	if (! testPhyHighFd(phy, udpListenSock))
+		return -1;
+#endif
 
-	std::cout << "[phy] Binding TCP listen socket to 127.0.0.1/60002... ";
-	PhySocket* tcpListenSock = testPhyInstance->tcpListen((const struct sockaddr*)&bindaddr);
-	if (! tcpListenSock) {
+	std::cout << "[phy] Binding ephemeral TCP loopback socket... ";
+	PhySocket* tcpListenSock = phy.tcpListen((const struct sockaddr*)&tcpAddr);
+	addrLen = sizeof(tcpAddr);
+	if (! tcpListenSock || getsockname(phy.getDescriptor(tcpListenSock), (struct sockaddr*)&tcpAddr, &addrLen) != 0) {
 		std::cout << "FAILED." << std::endl;
 		return -1;
 	}
@@ -1570,36 +1684,43 @@ static int testPhy()
 	uint64_t timeoutAt = OSUtils::now() + ZT_TEST_PHY_TIMEOUT_MS;
 	while ((OSUtils::now() < timeoutAt) && (phyTestUdpPacketCount < ZT_TEST_PHY_NUM_UDP_PACKETS)) {
 		if (phyTestUdpPacketsSent < ZT_TEST_PHY_NUM_UDP_PACKETS) {
-			if (! testPhyInstance->udpSend(udpListenSock, (const struct sockaddr*)&bindaddr, udpTestPayload, sizeof(udpTestPayload))) {
+			if (! phy.udpSend(udpListenSock, (const struct sockaddr*)&bindaddr, udpTestPayload, sizeof(udpTestPayload))) {
 				std::cout << "FAILED." << std::endl;
 				return -1;
 			}
 			else
 				++phyTestUdpPacketsSent;
 		}
-		testPhyInstance->poll(100);
+		phy.poll(100);
+	}
+	if ((phyTestUdpPacketsSent != ZT_TEST_PHY_NUM_UDP_PACKETS) || (phyTestUdpPacketCount != ZT_TEST_PHY_NUM_UDP_PACKETS)) {
+		std::cout << "sent " << phyTestUdpPacketsSent << ", received " << phyTestUdpPacketCount << " valid packets, expected " << ZT_TEST_PHY_NUM_UDP_PACKETS << ", FAILED." << std::endl;
+		return -1;
 	}
 	std::cout << "got " << phyTestUdpPacketCount << " packets, OK" << std::endl;
 
 	std::cout << "[phy] Testing TCP... ";
 	std::cout.flush();
 	timeoutAt = OSUtils::now() + ZT_TEST_PHY_TIMEOUT_MS;
-	while ((OSUtils::now() < timeoutAt) && (phyTestTcpByteCount < (ZT_TEST_PHY_NUM_VALID_TCP_CONNECTS * ZT_TEST_PHY_TCP_MESSAGE_SIZE))) {
+	while ((OSUtils::now() < timeoutAt) && (phyTestTcpByteCount < (ZT_TEST_PHY_NUM_VALID_TCP_CONNECTS * ZT_TEST_PHY_TCP_MESSAGE_SIZE) || phyTestTcpConnectFailCount < ZT_TEST_PHY_NUM_INVALID_TCP_CONNECTS)) {
 		if (phyTestTcpValidConnectionsAttempted < ZT_TEST_PHY_NUM_VALID_TCP_CONNECTS) {
 			++phyTestTcpValidConnectionsAttempted;
 			bool connected = false;
-			if (! testPhyInstance->tcpConnect((const struct sockaddr*)&bindaddr, connected, (void*)0, true))
+			if (! phy.tcpConnect((const struct sockaddr*)&tcpAddr, connected, (void*)0, true))
 				++phyTestTcpConnectFailCount;
 		}
 		if (phyTestTcpInvalidConnectionsAttempted < ZT_TEST_PHY_NUM_INVALID_TCP_CONNECTS) {
 			++phyTestTcpInvalidConnectionsAttempted;
 			bool connected = false;
-			if (! testPhyInstance->tcpConnect((const struct sockaddr*)&invalidAddr, connected, (void*)0, true))
+			if (! phy.tcpConnect((const struct sockaddr*)&invalidAddr, connected, (void*)0, true))
 				++phyTestTcpConnectFailCount;
 		}
-		testPhyInstance->poll(100);
+		phy.poll(100);
 	}
-	if (phyTestTcpByteCount < (ZT_TEST_PHY_NUM_VALID_TCP_CONNECTS * ZT_TEST_PHY_TCP_MESSAGE_SIZE)) {
+	if (phyTestTcpByteCount != (ZT_TEST_PHY_NUM_VALID_TCP_CONNECTS * ZT_TEST_PHY_TCP_MESSAGE_SIZE) ||
+		phyTestTcpAcceptCount != ZT_TEST_PHY_NUM_VALID_TCP_CONNECTS ||
+		phyTestTcpConnectSuccessCount != ZT_TEST_PHY_NUM_VALID_TCP_CONNECTS ||
+		phyTestTcpConnectFailCount != ZT_TEST_PHY_NUM_INVALID_TCP_CONNECTS) {
 		std::cout << "got " << phyTestTcpConnectSuccessCount << " connect successes, " << phyTestTcpConnectFailCount << " failures, and " << phyTestTcpByteCount << " bytes, FAILED." << std::endl;
 		return -1;
 	}

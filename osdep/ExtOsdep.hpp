@@ -163,6 +163,7 @@ class ExtOsdepTap : public EthernetTap {
 
 	virtual ~ExtOsdepTap();
 
+	virtual void stopReaders();
 	virtual void setEnabled(bool en);
 	virtual bool enabled() const;
 	virtual bool addIp(const InetAddress& ip);
@@ -186,11 +187,12 @@ class ExtOsdepTap : public EthernetTap {
 	std::string _homePath;
 	std::string _dev;
 	std::vector<MulticastGroup> _multicastGroups;
-	unsigned int _mtu;
+	std::atomic<unsigned int> _mtu;
 	int _fd;
-	int _shutdownSignalPipe[2];
+	int _shutdownSignalPipe[2] = { -1, -1 };
 	std::atomic_bool _enabled;
 	std::atomic_bool _run;
+	std::mutex _stopLock;
 	std::thread _tapReaderThread[2];
 	std::thread _tapProcessorThread;
 	std::mutex _buffers_l;

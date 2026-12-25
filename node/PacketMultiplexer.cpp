@@ -17,100 +17,125 @@
 
 namespace ZeroTier {
 
-PacketMultiplexer::PacketMultiplexer(const RuntimeEnvironment* renv)
+PacketMultiplexer::PacketMultiplexer(const RuntimeEnvironment* renv) : RR(renv)
 {
-	RR = renv;
-};
+}
 
-void PacketMultiplexer::putFrame(void* tPtr, uint64_t nwid, void** nuptr, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, unsigned int flowId)
+PacketMultiplexer::~PacketMultiplexer()
 {
-#if defined(__APPLE__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__WINDOWS__)
-	RR->node->putFrame(tPtr, nwid, nuptr, source, dest, etherType, vlanId, (const void*)data, len);
-	return;
-#endif
+	stop();
+}
 
-	if (! _enabled) {
-		RR->node->putFrame(tPtr, nwid, nuptr, source, dest, etherType, vlanId, (const void*)data, len);
+void PacketMultiplexer::putFrame(void* tPtr, const SharedPtr<Network>& network, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, unsigned int flowId)
+{
+	const Mode mode = _mode.load();
+	if (mode == DIRECT) {
+		RR->node->putFrame(tPtr, network->id(), network->userPtr(), source, dest, etherType, vlanId, data, len);
+		return;
+	}
+	if (mode == STOPPED || len > ZT_MAX_MTU) {
 		return;
 	}
 
-	PacketRecord* packet;
-	_rxPacketVector_m.lock();
-	if (_rxPacketVector.empty()) {
-		packet = new PacketRecord;
+	PacketPtr packet;
+	std::shared_ptr<PacketQueue> queue;
+	{
+		Mutex::Lock l(_pool_m);
+		if (_mode != QUEUED) {
+			return;
+		}
+		// A producer blocked in postLimit must keep its queue alive through stop.
+		queue = _rxPacketQueues[flowId % _rxPacketQueues.size()];
+		if (! _pool.empty()) {
+			packet = std::move(_pool.back());
+			_pool.pop_back();
+		}
 	}
-	else {
-		packet = _rxPacketVector.back();
-		_rxPacketVector.pop_back();
+	if (! packet) {
+		packet.reset(new PacketRecord);
 	}
-	_rxPacketVector_m.unlock();
 
 	packet->tPtr = tPtr;
-	packet->nwid = nwid;
-	packet->nuptr = nuptr;
+	packet->network = network;   // pins the original userPtr storage across leave/rejoin
 	packet->source = source.toInt();
 	packet->dest = dest.toInt();
 	packet->etherType = etherType;
 	packet->vlanId = vlanId;
 	packet->len = len;
-	packet->flowId = flowId;
 	memcpy(packet->data, data, len);
-
-	int bucket = flowId % _concurrency;
-	_rxPacketQueues[bucket]->postLimit(packet, 2048);
+	queue->postLimit(std::move(packet), 2048);
 }
 
 void PacketMultiplexer::setUpPostDecodeReceiveThreads(unsigned int concurrency, bool cpuPinningEnabled)
 {
 #if defined(__APPLE__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__WINDOWS__)
 	return;
+#else
+	Mutex::Lock l(_lifecycle_m);
+	// Reloading local.conf must not add a second consumer to any flow queue.
+	if (! concurrency || _mode != DIRECT) {
+		return;
+	}
+
+	try {
+		_rxPacketQueues.reserve(concurrency);
+		_rxThreads.reserve(concurrency);
+		_pool.reserve(2048 * (size_t)concurrency);
+		for (unsigned int i = 0; i < concurrency; ++i) {
+			auto queue = std::make_shared<PacketQueue>();
+			_rxPacketQueues.push_back(queue);
+			_rxThreads.emplace_back([this, queue, i]() {
+				fprintf(stderr, "Created post-decode packet ingestion thread %u\n", i);
+				PacketPtr packet;
+				while (queue->get(packet)) {
+					try {
+						RR->node->putFrame(packet->tPtr, packet->network->id(), packet->network->userPtr(), MAC(packet->source), MAC(packet->dest), packet->etherType, packet->vlanId, packet->data, packet->len);
+					}
+					catch (...) {
+						fprintf(stderr, "ERROR: exception delivering virtual network frame\n");
+					}
+					packet->network.zero();
+					Mutex::Lock l(_pool_m);
+					if (_pool.size() < _pool.capacity()) {
+						_pool.push_back(std::move(packet));
+					}
+				}
+			});
+		}
+		_mode = QUEUED;
+	}
+	catch (...) {
+		stopWorkers();
+		throw;
+	}
 #endif
-	_enabled = true;
-	_concurrency = concurrency;
+}
 
-	for (unsigned int i = 0; i < _concurrency; ++i) {
-		fprintf(stderr, "Reserved queue for thread %d\n", i);
-		_rxPacketQueues.push_back(new BlockingQueue<PacketRecord*>());
+void PacketMultiplexer::stop()
+{
+	Mutex::Lock l(_lifecycle_m);
+	{
+		Mutex::Lock poolLock(_pool_m);
+		_mode = STOPPED;
 	}
+	stopWorkers();
+}
 
-	// Each thread picks from its own queue to feed into the core
-	for (unsigned int i = 0; i < _concurrency; ++i) {
-		_rxThreads.push_back(std::thread([this, i]() {
-			fprintf(stderr, "Created post-decode packet ingestion thread %d\n", i);
-
-			PacketRecord* packet = nullptr;
-			for (;;) {
-				if (! _rxPacketQueues[i]->get(packet)) {
-					break;
-				}
-				if (! packet) {
-					break;
-				}
-
-				// fprintf(stderr, "popped packet from queue %d\n", i);
-
-				MAC sourceMac = MAC(packet->source);
-				MAC destMac = MAC(packet->dest);
-
-				RR->node->putFrame(packet->tPtr, packet->nwid, packet->nuptr, sourceMac, destMac, packet->etherType, 0, (const void*)packet->data, packet->len);
-				{
-					Mutex::Lock l(_rxPacketVector_m);
-					_rxPacketVector.push_back(packet);
-				}
-				/*
-				if (ZT_ResultCode_isFatal(err)) {
-					char tmp[256];
-					OSUtils::ztsnprintf(tmp, sizeof(tmp), "error processing packet: %d", (int)err);
-					Mutex::Lock _l(_termReason_m);
-					_termReason = ONE_UNRECOVERABLE_ERROR;
-					_fatalErrorMessage = tmp;
-					this->terminate();
-					break;
-				}
-				*/
-			}
-		}));
+// Called with _lifecycle_m held and no new producers admitted. Do not hold
+// _pool_m while joining: a worker may still be recycling its last frame.
+void PacketMultiplexer::stopWorkers()
+{
+	for (auto& queue : _rxPacketQueues) {
+		queue->stop();
 	}
+	for (auto& thread : _rxThreads) {
+		if (thread.joinable()) {
+			thread.join();
+		}
+	}
+	_rxThreads.clear();
+	_rxPacketQueues.clear();   // pending packets are owned by the queues
+	_pool.clear();
 }
 
 }	// namespace ZeroTier

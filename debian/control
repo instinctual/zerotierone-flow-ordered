@@ -3,14 +3,16 @@ Maintainer: Adam Ierymenko <adam.ierymenko@zerotier.com>
 Section: net
 Priority: optional
 Standards-Version: 3.9.6
-Build-Depends: debhelper
+Build-Depends: debhelper (>= 10), git, pkg-config, libssl-dev,
+ cargo (>= 1.88) [amd64 i386 arm64] <!pkg.zerotier-one.external-rust>,
+ rustc (>= 1.88) [amd64 i386 arm64] <!pkg.zerotier-one.external-rust>
 Vcs-Git: git://github.com/zerotier/ZeroTierOne
 Vcs-Browser: https://github.com/zerotier/ZeroTierOne
 Homepage: https://www.zerotier.com/
 
 Package: zerotier-one
 Architecture: any
-Depends: adduser, libstdc++6 (>= 5), openssl
+Depends: adduser, openssl, ${shlibs:Depends}, ${misc:Depends}
 Homepage: https://www.zerotier.com/
 Description: ZeroTier network virtualization service
  ZeroTier One lets you join ZeroTier virtual networks and

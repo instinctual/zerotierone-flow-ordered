@@ -10,9 +10,13 @@
 
 #include "../node/AtomicCounter.hpp"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <iostream>
 #include <list>
+#include <new>
+#include <stdexcept>
+#include <sys/select.h>
 #include <sys/times.h>
 #include <unistd.h>
 
@@ -106,21 +110,18 @@ template <typename M, typename R> static bool __eodXchg(const M& m, unsigned rm,
 	return __eodWait(rm, r);
 }
 
-template <typename M, typename R> static bool eodXchg(const M& m, unsigned rm, R& r)
-{
-	Mutex::Lock l(eodMutex);
-	return __eodXchg(m, rm, r);
-}
-
 void ExtOsdep::init(int fd1, int fd2)
 {
 	eodFd = fd1;
 	eodMgmtFd = fd2;
-	fcntl(eodMgmtFd, F_SETFL, O_NONBLOCK);
+	if (fd2 < 0 || fd2 >= FD_SETSIZE || fd2 == fd1 || fcntl(fd2, F_SETFL, O_NONBLOCK) < 0)
+		eodMgmtFd = -1;
 }
 
 void ExtOsdep::started(int* f, void** cp)
 {
+	if (eodMgmtFd < 0 || fcntl(eodMgmtFd, F_GETFD) < 0)
+		throw std::runtime_error("invalid external management descriptor for select()");
 	*f = eodMgmtFd;
 	*cp = (void*)eodMgmtFd;
 
@@ -256,6 +257,16 @@ bool ExtOsdep::getBindAddrs(std::map<InetAddress, std::string>& ret)
 	return resp->result;
 }
 
+// Caller holds eodMutex, including on failure after a successful ADDTAP.
+static void eodDeleteTapLocked(const char* name)
+{
+	zt_eod_msg_deltap req;
+	req.cmd = ZT_EOD_MSG_DELTAP;
+	strncpyx(req.name, name, sizeof(req.name));
+	unsigned char resp;
+	__eodXchg(req, ZT_EOD_MSG_DELTAPRESP, resp);
+}
+
 ExtOsdepTap::ExtOsdepTap(
 	const char* homePath,
 	const MAC& mac,
@@ -271,8 +282,8 @@ ExtOsdepTap::ExtOsdepTap(
 	, _mac(mac)
 	, _homePath(homePath)
 	, _mtu(mtu)
-	, _fd(0)
-	, _enabled(true)
+	, _fd(-1)
+	, _enabled(false)
 	, _run(true)
 {
 	zt_eod_msg_addtap req;
@@ -287,46 +298,42 @@ ExtOsdepTap::ExtOsdepTap(
 
 	Mutex::Lock l(eodMutex);
 	__eodSend(req);
-	_fd = -1;
-	if (__eodWait(ZT_EOD_MSG_ADDTAPRESP, (unsigned char*)&resp, sizeof(resp), sizeof(resp), &_fd) != sizeof(resp)) {
+	if (__eodWait(ZT_EOD_MSG_ADDTAPRESP, (unsigned char*)&resp, sizeof(resp), sizeof(resp), &_fd) != sizeof(resp)
+		|| ! resp.name[0] || ! memchr(resp.name, 0, sizeof(resp.name))) {
+		if (_fd >= 0)
+			::close(_fd);
 		throw std::runtime_error(std::string("could not create TAP"));
 	}
 
-	_dev = resp.name;
-	if (_dev.empty() || _fd < 0) {
-		throw std::runtime_error(std::string("could not create TAP"));
-	}
+	try {
+		_dev = resp.name;
+		if (_fd < 0 || _fd >= FD_SETSIZE || ::pipe(_shutdownSignalPipe) != 0
+			|| _shutdownSignalPipe[0] >= FD_SETSIZE || fcntl(_fd, F_SETFL, O_NONBLOCK) < 0)
+			throw std::runtime_error("could not prepare TAP descriptors for select()");
 
-	fcntl(_fd, F_SETFL, O_NONBLOCK);
-
-	(void)::pipe(_shutdownSignalPipe);
-	for (unsigned int t = 0; t < 2; ++t) {
-		_tapReaderThread[t] = std::thread([this, t] {
-			fd_set readfds, nullfds;
-			int n, nfds, r;
+		auto readTap = [this] {
+			fd_set readfds;
+			const int nfds = std::max(_shutdownSignalPipe[0], _fd) + 1;
+			int r = 0;
 			void* buf = nullptr;
 			std::vector<void*> buffers;
 
-			if (! _run) {
-				return;
-			}
-
-			FD_ZERO(&readfds);
-			FD_ZERO(&nullfds);
-			nfds = (int)std::max(_shutdownSignalPipe[0], _fd) + 1;
-
-			r = 0;
-			for (;;) {
+			while (_run) {
+				FD_ZERO(&readfds);
 				FD_SET(_shutdownSignalPipe[0], &readfds);
 				FD_SET(_fd, &readfds);
-				select(nfds, &readfds, &nullfds, &nullfds, (struct timeval*)0);
+				if (::select(nfds, &readfds, nullptr, nullptr, nullptr) < 0) {
+					if (errno == EINTR)
+						continue;
+					break;
+				}
 
-				if (FD_ISSET(_shutdownSignalPipe[0], &readfds)) {	// writes to shutdown pipe terminate thread
+				if (! _run || FD_ISSET(_shutdownSignalPipe[0], &readfds)) {
 					break;
 				}
 
 				if (FD_ISSET(_fd, &readfds)) {
-					for (;;) {	 // read until there are no more packets, then return to outer select() loop
+					while (_run) {	 // A busy TAP may never drain back to select().
 						if (! buf) {
 							// To reduce use of the mutex, we keep a local buffer vector and
 							// swap (which is a pointer swap) with the global one when it's
@@ -347,21 +354,27 @@ ExtOsdepTap::ExtOsdepTap(
 							}
 						}
 
-						n = (int)::read(_fd, reinterpret_cast<uint8_t*>(buf) + r, ZT_TAP_BUF_SIZE - r);
+						const int n = (int)::read(_fd, reinterpret_cast<uint8_t*>(buf) + r, ZT_TAP_BUF_SIZE - r);
 						if (n > 0) {
 							// Some tap drivers like to send the ethernet frame and the
 							// payload in two chunks, so handle that by accumulating
 							// data until we have at least a frame.
 							r += n;
 							if (r > 14) {
-								if (r > ((int)_mtu + 14)) {	  // sanity check for weird TAP behavior on some platforms
-									r = _mtu + 14;
+								const unsigned int mtu = _mtu.load();
+								if (static_cast<unsigned int>(r - 14) > mtu) {
+									r = mtu + 14;
 								}
 
-								if (_enabled && _tapqsize.load() < 1000) {
+								if (_run && _enabled && _tapqsize.load() < 1000) {
 									++_tapqsize;
-									_tapq.post(std::pair<void*, int>(buf, r));
-									buf = nullptr;
+									try {
+										_tapq.post(std::pair<void*, int>(buf, r));
+										buf = nullptr;
+									}
+									catch (const std::bad_alloc&) {
+										--_tapqsize;
+									}
 								}
 
 								r = 0;
@@ -374,68 +387,90 @@ ExtOsdepTap::ExtOsdepTap(
 					}
 				}
 			}
-		});
-	}
+			free(buf);
+			for (void* cached : buffers)
+				free(cached);
+		};
+		for (auto& reader : _tapReaderThread)
+			reader = std::thread(readTap);
 
-	_tapProcessorThread = std::thread([this] {
-		MAC to, from;
-		std::pair<void*, int> qi;
-		while (_tapq.get(qi)) {
-			--_tapqsize;
-			uint8_t* const b = reinterpret_cast<uint8_t*>(qi.first);
-			if (b) {
-				to.setTo(b, 6);
-				from.setTo(b + 6, 6);
-				unsigned int etherType = Utils::ntoh(((const uint16_t*)b)[6]);
-				_handler(_arg, nullptr, _nwid, from, to, etherType, 0, (const void*)(b + 14), (unsigned int)(qi.second - 14));
-				{
+		_tapProcessorThread = std::thread([this] {
+			std::pair<void*, int> qi;
+			while (_tapq.get(qi)) {
+				--_tapqsize;
+				if (! _run) {
+					free(qi.first);
+					break;
+				}
+				uint8_t* const b = reinterpret_cast<uint8_t*>(qi.first);
+				const MAC to(b, 6), from(b + 6, 6);
+				const unsigned int etherType = Utils::ntoh(((const uint16_t*)b)[6]);
+				try {
+					_handler(_arg, nullptr, _nwid, from, to, etherType, 0, (const void*)(b + 14), (unsigned int)(qi.second - 14));
 					std::lock_guard<std::mutex> l(_buffers_l);
 					if (_buffers.size() < 128) {
 						_buffers.push_back(qi.first);
-					}
-					else {
-						free(qi.first);
+						continue;
 					}
 				}
+				catch (...) {
+					// A rejected frame or failed cache allocation must not kill the processor.
+				}
+				free(qi.first);
 			}
-			else {
-				break;
-			}
+		});
+		_enabled = true;
+	}
+	catch (...) {
+		stopReaders();
+		if (_fd >= 0)
+			::close(_fd);
+		eodDeleteTapLocked(resp.name);
+		throw;
+	}
+}
+
+void ExtOsdepTap::stopReaders()
+{
+	std::lock_guard<std::mutex> lock(_stopLock);
+	if (! _run.exchange(false))
+		return;
+
+	if (_shutdownSignalPipe[1] >= 0) {
+		// Neither reader consumes the byte, so a single write wakes both.
+		while (::write(_shutdownSignalPipe[1], "\0", 1) < 0 && errno == EINTR) {
 		}
-	});
+	}
+	for (auto& reader : _tapReaderThread) {
+		if (reader.joinable())
+			reader.join();
+	}
+	// No producers remain. Reclaim queued frames without allocating a drain
+	// vector, then wake the processor if it was waiting on an empty queue.
+	std::pair<void*, int> frame;
+	while (_tapq.get(frame, 0) == decltype(_tapq)::OK) {
+		--_tapqsize;
+		free(frame.first);
+	}
+	_tapq.stop();
+	if (_tapProcessorThread.joinable())
+		_tapProcessorThread.join();
+
+	for (int fd : _shutdownSignalPipe) {
+		if (fd >= 0)
+			::close(fd);
+	}
+	for (void* cached : _buffers)
+		free(cached);
+	_buffers.clear();
 }
 
 ExtOsdepTap::~ExtOsdepTap()
 {
-	_run = false;
-
-	(void)::write(_shutdownSignalPipe[1], "\0", 1);	  // causes reader thread(s) to exit
-	_tapq.post(std::pair<void*, int>(nullptr, 0));	  // causes processor thread to exit
-
-	_tapReaderThread[0].join();
-	_tapReaderThread[1].join();
-	_tapProcessorThread.join();
-
+	stopReaders();
 	::close(_fd);
-	::close(_shutdownSignalPipe[0]);
-	::close(_shutdownSignalPipe[1]);
-
-	for (std::vector<void*>::iterator i(_buffers.begin()); i != _buffers.end(); ++i) {
-		free(*i);
-	}
-	std::vector<std::pair<void*, int> > dv(_tapq.drain());
-	for (std::vector<std::pair<void*, int> >::iterator i(dv.begin()); i != dv.end(); ++i) {
-		if (i->first) {
-			free(i->first);
-		}
-	}
-
-	zt_eod_msg_deltap req;
-	req.cmd = ZT_EOD_MSG_DELTAP;
-	strcpy(req.name, _dev.c_str());
-
-	unsigned char resp;
-	eodXchg(req, ZT_EOD_MSG_DELTAPRESP, resp);
+	Mutex::Lock l(eodMutex);
+	eodDeleteTapLocked(_dev.c_str());
 }
 
 void ExtOsdepTap::setEnabled(bool en)
@@ -445,7 +480,7 @@ void ExtOsdepTap::setEnabled(bool en)
 
 bool ExtOsdepTap::enabled() const
 {
-	return _enabled;
+	return _enabled && _run;
 }
 
 void ExtOsdepTap::doRemoveIp(const InetAddress& ip)
@@ -533,7 +568,7 @@ std::vector<InetAddress> ExtOsdepTap::ips() const
 void ExtOsdepTap::put(const MAC& from, const MAC& to, unsigned int etherType, const void* data, unsigned int len)
 {
 	char putBuf[ZT_MAX_MTU + 64];
-	if ((_fd > 0) && (len <= _mtu) && (_enabled)) {
+	if (_fd >= 0 && enabled() && len <= _mtu.load() && len <= ZT_MAX_MTU) {
 		to.copyTo(putBuf, 6);
 		from.copyTo(putBuf + 6, 6);
 		*((uint16_t*)(putBuf + 12)) = htons((uint16_t)etherType);
@@ -557,7 +592,7 @@ void ExtOsdepTap::scanMulticastGroups(std::vector<MulticastGroup>& added, std::v
 	std::vector<MulticastGroup> newGroups;
 
 	int fd = ::open("/proc/net/dev_mcast", O_RDONLY);
-	if (fd > 0) {
+	if (fd >= 0) {
 		char buf[131072];
 		int n = (int)::read(fd, buf, sizeof(buf));
 		if ((n > 0) && (n < (int)sizeof(buf))) {
@@ -606,10 +641,10 @@ void ExtOsdepTap::scanMulticastGroups(std::vector<MulticastGroup>& added, std::v
 }
 void ExtOsdepTap::setMtu(unsigned int mtu)
 {
-	if (mtu == _mtu) {
+	Mutex::Lock l(eodMutex);
+	if (mtu == _mtu.load()) {
 		return;
 	}
-	_mtu = mtu;
 
 	zt_eod_msg_setmtu req;
 	req.cmd = ZT_EOD_MSG_SETMTU;
@@ -617,7 +652,9 @@ void ExtOsdepTap::setMtu(unsigned int mtu)
 	req.mtu = mtu;
 
 	unsigned char resp;
-	eodXchg(req, ZT_EOD_MSG_SETMTURESP, resp);
+	if (! __eodXchg(req, ZT_EOD_MSG_SETMTURESP, resp))
+		throw std::runtime_error("could not update external TAP MTU");
+	_mtu = mtu;
 }
 
 }	// namespace ZeroTier

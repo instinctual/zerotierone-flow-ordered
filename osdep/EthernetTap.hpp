@@ -40,6 +40,9 @@ class EthernetTap {
 	EthernetTap();
 	virtual ~EthernetTap();
 
+	// A retiring port may still be referenced by an in-flight frame callback.
+	// Stop its readers while the service still owns it, outside the network lock.
+	virtual void stopReaders() {}
 	virtual void setEnabled(bool en) = 0;
 	virtual bool enabled() const = 0;
 	virtual bool addIp(const InetAddress& ip) = 0;

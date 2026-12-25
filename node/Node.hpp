@@ -71,8 +71,8 @@ class Node : public NetworkController::Sender {
 		unsigned int frameLength,
 		volatile int64_t* nextBackgroundTaskDeadline);
 	ZT_ResultCode processBackgroundTasks(void* tptr, int64_t now, volatile int64_t* nextBackgroundTaskDeadline);
-	ZT_ResultCode join(uint64_t nwid, void* uptr, void* tptr);
-	ZT_ResultCode leave(uint64_t nwid, void** uptr, void* tptr);
+	ZT_ResultCode join(uint64_t nwid, void* uptr, void* tptr, bool requirePort = false);
+	ZT_ResultCode leave(uint64_t nwid, void** uptr, void* tptr, bool forgetSaved = false);
 	ZT_ResultCode multicastSubscribe(void* tptr, uint64_t nwid, uint64_t multicastGroup, unsigned long multicastAdi);
 	ZT_ResultCode multicastUnsubscribe(uint64_t nwid, uint64_t multicastGroup, unsigned long multicastAdi);
 	ZT_ResultCode orbit(void* tptr, uint64_t moonWorldId, uint64_t moonSeed);
@@ -301,6 +301,7 @@ class Node : public NetworkController::Sender {
 	}
 
 	void initMultithreading(unsigned int concurrency, bool cpuPinningEnabled);
+	void stopMultithreading();
 
   public:
 	RuntimeEnvironment _RR;
@@ -344,6 +345,7 @@ class Node : public NetworkController::Sender {
 
 	Hashtable<uint64_t, SharedPtr<Network> > _networks;
 	Mutex _networks_m;
+	Mutex _networkOps_m;
 
 	std::vector<InetAddress> _directPaths;
 	Mutex _directPaths_m;

@@ -134,6 +134,7 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 
 	struct PhySocketImpl {
 		PhySocketType type;
+		bool borrowed = false;
 		ZT_PHY_SOCKFD_TYPE sock;
 		void* uptr;	  // user-settable pointer
 		uint16_t localPort;
@@ -153,6 +154,49 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 
 	bool _noDelay;
 	bool _noCheck;
+
+	// On Unix the descriptor itself indexes fd_set, regardless of socket count.
+	// Winsock stores opaque SOCKET handles in a counted array instead.
+	static inline bool _isSelectable(ZT_PHY_SOCKFD_TYPE fd)
+	{
+#if defined(_WIN32) || defined(_WIN64)
+		return ZT_PHY_SOCKFD_VALID(fd);
+#else
+		return fd >= 0 && fd < FD_SETSIZE;
+#endif
+	}
+
+	// Only for descriptors we own, never for wrapSocket()'s caller-owned fd.
+	static inline bool _checkNewSocket(ZT_PHY_SOCKFD_TYPE fd)
+	{
+		if (_isSelectable(fd))
+			return true;
+		if (ZT_PHY_SOCKFD_VALID(fd))
+			ZT_PHY_CLOSE_SOCKET(fd);
+		return false;
+	}
+
+	static inline void _setBufferSize(ZT_PHY_SOCKFD_TYPE fd, int option, int size, int minimum)
+	{
+		while (size > 0) {
+			if (::setsockopt(fd, SOL_SOCKET, option, (const char*)&size, sizeof(size)) == 0 || size <= minimum)
+				return;
+
+			// Smaller requests can help with size/resource limits, not denied or unsupported options.
+#if defined(_WIN32) || defined(_WIN64)
+			const int err = WSAGetLastError();
+			if (err != WSAENOBUFS && err != WSAEINVAL && err != WSAEMSGSIZE)
+				return;
+#else
+			const int err = errno;
+			if (err != ENOBUFS && err != ENOMEM && err != EINVAL && err != EMSGSIZE)
+				return;
+#endif
+			size /= 2;
+			if (size < minimum)
+				size = minimum;
+		}
+	}
 
   public:
 	/**
@@ -187,21 +231,34 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 			int len = sizeof(inaddr);
 			getsockname(lst, &addr, &len);
 			pipes[0] = ::socket(AF_INET, SOCK_STREAM, 0);
-			if (pipes[0] == INVALID_SOCKET)
+			if (pipes[0] == INVALID_SOCKET) {
+				closesocket(lst);
 				throw std::runtime_error("unable to create pipes for select() abort");
+			}
 			connect(pipes[0], &addr, len);
 			pipes[1] = accept(lst, 0, 0);
 			closesocket(lst);
+			if (pipes[1] == INVALID_SOCKET) {
+				closesocket(pipes[0]);
+				throw std::runtime_error("unable to create pipes for select() abort");
+			}
 		}
 #else	 // not Windows
 		int pipes[2];
 		if (::pipe(pipes))
 			throw std::runtime_error("unable to create pipes for select() abort");
+		if (! _isSelectable(pipes[0])) {
+			::close(pipes[0]);
+			::close(pipes[1]);
+			throw std::runtime_error("select() abort pipe exceeds FD_SETSIZE");
+		}
+		FD_SET(pipes[0], &_readfds);
 #endif	 // Windows or not
 
-		_nfds = (pipes[0] > pipes[1]) ? (long)pipes[0] : (long)pipes[1];
 		_whackReceiveSocket = pipes[0];
 		_whackSendSocket = pipes[1];
+		// The write end is never selected and may be above FD_SETSIZE.
+		_nfds = (long)_whackReceiveSocket;
 		_noDelay = noDelay;
 		_noCheck = noCheck;
 	}
@@ -300,7 +357,7 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 	 */
 	inline PhySocket* wrapSocket(ZT_PHY_SOCKFD_TYPE fd, void* uptr = (void*)0)
 	{
-		if (_socks.size() >= ZT_PHY_MAX_SOCKETS)
+		if (! _isSelectable(fd) || _socks.size() >= ZT_PHY_MAX_SOCKETS)
 			return (PhySocket*)0;
 		try {
 			_socks.push_back(PhySocketImpl());
@@ -313,6 +370,7 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 			_nfds = (long)fd;
 		FD_SET(fd, &_readfds);
 		sws.type = ZT_PHY_SOCKET_UNIX_IN; /* TODO: Type was changed to allow for CBs with new RPC model */
+		sws.borrowed = true;
 		sws.sock = fd;
 		sws.uptr = uptr;
 		memset(&(sws.saddr), 0, sizeof(struct sockaddr_storage));
@@ -335,27 +393,14 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 			return (PhySocket*)0;
 
 		ZT_PHY_SOCKFD_TYPE s = ::socket(localAddress->sa_family, SOCK_DGRAM, 0);
-		if (! ZT_PHY_SOCKFD_VALID(s))
+		if (! _checkNewSocket(s))
 			return (PhySocket*)0;
 
-		if (receiveBufferSize > 0) {
-			int bs = receiveBufferSize;
-			while (bs >= 65536) {
-				int tmpbs = bs;
-				if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char*)&tmpbs, sizeof(tmpbs)) == 0)
-					break;
-				bs -= 4096;
-			}
-		}
-		if (sendBufferSize > 0) {
-			int bs = sendBufferSize;
-			while (bs >= 65536) {
-				int tmpbs = bs;
-				if (setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char*)&tmpbs, sizeof(tmpbs)) == 0)
-					break;
-				bs -= 4096;
-			}
-		}
+		const int minimum = 65536;	 // preserve the UDP floor, including for the shared-size overload
+		if (receiveBufferSize >= minimum)
+			_setBufferSize(s, SO_RCVBUF, receiveBufferSize, minimum);
+		if (sendBufferSize >= minimum)
+			_setBufferSize(s, SO_SNDBUF, sendBufferSize, minimum);
 
 #if defined(_WIN32) || defined(_WIN64)
 		{
@@ -525,7 +570,7 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 		strcpy(sun.sun_path, path);
 
 		ZT_PHY_SOCKFD_TYPE s = ::socket(PF_UNIX, SOCK_STREAM, 0);
-		if (! ZT_PHY_SOCKFD_VALID(s))
+		if (! _checkNewSocket(s))
 			return (PhySocket*)0;
 
 		::fcntl(s, F_SETFL, O_NONBLOCK);
@@ -575,7 +620,7 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 			return (PhySocket*)0;
 
 		ZT_PHY_SOCKFD_TYPE s = ::socket(localAddress->sa_family, SOCK_STREAM, 0);
-		if (! ZT_PHY_SOCKFD_VALID(s))
+		if (! _checkNewSocket(s))
 			return (PhySocket*)0;
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -658,14 +703,13 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 	 */
 	inline PhySocket* tcpConnect(const struct sockaddr* remoteAddress, bool& connected, void* uptr = (void*)0, bool callConnectHandler = true)
 	{
+		connected = false;
 		if (_socks.size() >= ZT_PHY_MAX_SOCKETS)
 			return (PhySocket*)0;
 
 		ZT_PHY_SOCKFD_TYPE s = ::socket(remoteAddress->sa_family, SOCK_STREAM, 0);
-		if (! ZT_PHY_SOCKFD_VALID(s)) {
-			connected = false;
+		if (! _checkNewSocket(s))
 			return (PhySocket*)0;
-		}
 
 #if defined(_WIN32) || defined(_WIN64)
 		{
@@ -750,8 +794,7 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 	/**
 	 * Try to set buffer sizes as close to the given value as possible
 	 *
-	 * This will try the specified value and then lower values in 16K increments
-	 * until one works.
+	 * Retry smaller values on size/resource errors, down to 16 KiB.
 	 *
 	 * @param sock Socket
 	 * @param receiveBufferSize Desired size of receive buffer
@@ -759,23 +802,9 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 	 */
 	inline void setBufferSizes(const PhySocket* sock, int receiveBufferSize, int sendBufferSize)
 	{
-		PhySocketImpl& sws = *(reinterpret_cast<PhySocketImpl*>(sock));
-		if (receiveBufferSize > 0) {
-			while (receiveBufferSize > 0) {
-				int tmpbs = receiveBufferSize;
-				if (::setsockopt(sws.sock, SOL_SOCKET, SO_RCVBUF, (const char*)&tmpbs, sizeof(tmpbs)) == 0)
-					break;
-				receiveBufferSize -= 16384;
-			}
-		}
-		if (sendBufferSize > 0) {
-			while (sendBufferSize > 0) {
-				int tmpbs = sendBufferSize;
-				if (::setsockopt(sws.sock, SOL_SOCKET, SO_SNDBUF, (const char*)&tmpbs, sizeof(tmpbs)) == 0)
-					break;
-				sendBufferSize -= 16384;
-			}
-		}
+		const PhySocketImpl& sws = *reinterpret_cast<const PhySocketImpl*>(sock);
+		_setBufferSize(sws.sock, SO_RCVBUF, receiveBufferSize, 16384);
+		_setBufferSize(sws.sock, SO_SNDBUF, sendBufferSize, 16384);
 	}
 
 	/**
@@ -934,13 +963,18 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 		memcpy(&wfds, &_writefds, sizeof(wfds));
 #if defined(_WIN32) || defined(_WIN64)
 		memcpy(&efds, &_exceptfds, sizeof(efds));
+		// Keep Winsock's full socket capacity; only add the wakeup if a slot is free.
+		if (rfds.fd_count < FD_SETSIZE)
+			FD_SET(_whackReceiveSocket, &rfds);
+		const int nfds = 0;	  // ignored by Winsock
 #else
 		FD_ZERO(&efds);
+		const int nfds = (int)_nfds + 1;
 #endif
 
 		tv.tv_sec = (long)(timeout / 1000);
 		tv.tv_usec = (long)((timeout % 1000) * 1000);
-		if (::select((int)_nfds + 1, &rfds, &wfds, &efds, (timeout > 0) ? &tv : (struct timeval*)0) <= 0)
+		if (::select(nfds, &rfds, &wfds, &efds, (timeout > 0) ? &tv : (struct timeval*)0) <= 0)
 			return;
 
 		if (FD_ISSET(_whackReceiveSocket, &rfds)) {
@@ -1012,7 +1046,7 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 						memset(&ss, 0, sizeof(ss));
 						socklen_t slen = sizeof(ss);
 						ZT_PHY_SOCKFD_TYPE newSock = ::accept(s->sock, (struct sockaddr*)&ss, &slen);
-						if (ZT_PHY_SOCKFD_VALID(newSock)) {
+						if (_checkNewSocket(newSock)) {
 							if (_socks.size() >= ZT_PHY_MAX_SOCKETS) {
 								ZT_PHY_CLOSE_SOCKET(newSock);
 							}
@@ -1033,7 +1067,13 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 								}
 								fcntl(newSock, F_SETFL, O_NONBLOCK);
 #endif
-								_socks.push_back(PhySocketImpl());
+								try {
+									_socks.push_back(PhySocketImpl());
+								}
+								catch (...) {
+									ZT_PHY_CLOSE_SOCKET(newSock);
+									break;
+								}
 								PhySocketImpl& sws = _socks.back();
 								FD_SET(newSock, &_readfds);
 								if ((long)newSock > _nfds)
@@ -1143,13 +1183,19 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 						memset(&ss, 0, sizeof(ss));
 						socklen_t slen = sizeof(ss);
 						ZT_PHY_SOCKFD_TYPE newSock = ::accept(s->sock, (struct sockaddr*)&ss, &slen);
-						if (ZT_PHY_SOCKFD_VALID(newSock)) {
+						if (_checkNewSocket(newSock)) {
 							if (_socks.size() >= ZT_PHY_MAX_SOCKETS) {
 								ZT_PHY_CLOSE_SOCKET(newSock);
 							}
 							else {
 								fcntl(newSock, F_SETFL, O_NONBLOCK);
-								_socks.push_back(PhySocketImpl());
+								try {
+									_socks.push_back(PhySocketImpl());
+								}
+								catch (...) {
+									ZT_PHY_CLOSE_SOCKET(newSock);
+									break;
+								}
 								PhySocketImpl& sws = _socks.back();
 								FD_SET(newSock, &_readfds);
 								if ((long)newSock > _nfds)
@@ -1211,7 +1257,7 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 		FD_CLR(sws.sock, &_exceptfds);
 #endif
 
-		if (sws.type != ZT_PHY_SOCKET_FD)
+		if (! sws.borrowed && sws.type != ZT_PHY_SOCKET_FD)
 			ZT_PHY_CLOSE_SOCKET(sws.sock);
 
 #ifdef __UNIX_LIKE__
@@ -1238,6 +1284,8 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 					break;
 				case ZT_PHY_SOCKET_UNIX_IN:
 #ifdef __UNIX_LIKE__
+					if (sws.borrowed)
+						break;
 					try {
 						_handler->phyOnUnixClose(sock, &(sws.uptr));
 					}
@@ -1254,9 +1302,7 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 		sws.type = ZT_PHY_SOCKET_CLOSED;
 
 		if ((long)sws.sock >= (long)_nfds) {
-			long nfds = (long)_whackSendSocket;
-			if ((long)_whackReceiveSocket > nfds)
-				nfds = (long)_whackReceiveSocket;
+			long nfds = (long)_whackReceiveSocket;
 			for (typename std::list<PhySocketImpl>::iterator s(_socks.begin()); s != _socks.end(); ++s) {
 				if ((s->type != ZT_PHY_SOCKET_CLOSED) && ((long)s->sock > nfds))
 					nfds = (long)s->sock;

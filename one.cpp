@@ -51,6 +51,7 @@
 
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -1692,6 +1693,79 @@ static void _sighandlerQuit(int sig)
 }
 #endif
 
+#ifdef __LINUX__
+// Read from offset zero without advancing the descriptor used for the sysctl write.
+static long readUdpBufferLimit(int fd, const char* path)
+{
+	char buf[32] = {};
+	const ssize_t len = pread(fd, buf, sizeof(buf), 0);
+	if (len < 0) {
+		fprintf(stderr, "WARNING: cannot read %s: %s" ZT_EOL_S, path, strerror(errno));
+		return -1;
+	}
+
+	// Expect one complete unsigned decimal line from procfs. Never act on a partial read.
+	if (len > 1 && (size_t)len < sizeof(buf) && buf[len - 1] == '\n' && buf[0] >= '0' && buf[0] <= '9') {
+		char* end;
+		errno = 0;
+		const long current = strtol(buf, &end, 10);
+		if (! errno && end == buf + len - 1)
+			return current;
+	}
+	fprintf(stderr, "WARNING: cannot determine current limit for %s" ZT_EOL_S, path);
+	return -1;
+}
+
+// Linux silently clamps SO_RCVBUF/SO_SNDBUF to these host-wide ceilings.
+// Only raise a known low value. Read-only or missing sysctls must not prevent startup.
+static void ensureUdpBufferLimit(const char* path, int minimum)
+{
+	const int probe = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (probe < 0) {
+		fprintf(stderr, "WARNING: cannot read %s: %s" ZT_EOL_S, path, strerror(errno));
+		return;
+	}
+	const long initial = readUdpBufferLimit(probe, path);
+	close(probe);
+	if (initial < 0 || initial >= minimum)
+		return;
+
+	const int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0) {
+		fprintf(stderr, "WARNING: cannot raise %s from %ld to %d: %s" ZT_EOL_S, path, initial, minimum, strerror(errno));
+		return;
+	}
+
+	// Coordinate concurrent ZeroTier starts on the sysctl itself. Don't let an
+	// unrelated lock holder block startup indefinitely.
+	for (unsigned int retries = 0; flock(fd, LOCK_EX | LOCK_NB) != 0; ++retries) {
+		if (errno != EWOULDBLOCK || retries == 10) {
+			fprintf(stderr, "WARNING: cannot lock %s: %s" ZT_EOL_S, path, strerror(errno));
+			close(fd);
+			return;
+		}
+		usleep(10000);
+	}
+
+	// procfs has no atomic raise operation: a writer ignoring flock can still
+	// race the final check. Re-read under the lock and verify without retrying.
+	const std::string value = std::to_string(minimum) + "\n";
+	const long current = readUdpBufferLimit(fd, path);
+	if (current >= 0 && current < minimum) {
+		const ssize_t written = write(fd, value.data(), value.size());
+		if (written != (ssize_t)value.size()) {
+			fprintf(stderr, "WARNING: cannot raise %s from %ld to %d: %s" ZT_EOL_S, path, current, minimum, written < 0 ? strerror(errno) : "short write");
+		}
+		else {
+			const long actual = readUdpBufferLimit(fd, path);
+			if (actual >= 0 && actual < minimum)
+				fprintf(stderr, "WARNING: %s still below %d after write (actual=%ld)" ZT_EOL_S, path, minimum, actual);
+		}
+	}
+	close(fd);
+}
+#endif
+
 // Drop privileges on Linux, if supported by libc etc. and "zerotier-one" user exists on system
 #if defined(__LINUX__) && ! defined(ZT_NO_CAPABILITIES)
 #ifndef PR_CAP_AMBIENT
@@ -2377,6 +2451,11 @@ int main(int argc, char** argv)
 #endif	 // __WINDOWS__
 
 #ifdef __UNIX_LIKE__
+#ifdef __LINUX__
+	// Do this once per daemon start, before dropping privileges and opening any UDP sockets.
+	ensureUdpBufferLimit("/proc/sys/net/core/rmem_max", ZT_UDP_DESIRED_RCVBUF_SIZE);
+	ensureUdpBufferLimit("/proc/sys/net/core/wmem_max", ZT_UDP_DESIRED_SNDBUF_SIZE);
+#endif
 #ifdef ZT_HAVE_DROP_PRIVILEGES
 	if (! skipRootCheck)
 		dropPrivileges(argv[0], homeDir);

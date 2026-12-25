@@ -26,6 +26,7 @@
 #include "SharedPtr.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <stdexcept>
 #include <stdint.h>
@@ -75,6 +76,7 @@ class Network {
 	Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void* uptr, const NetworkConfig* nconf);
 
 	~Network();
+	void persistMembership(void* tPtr);
 
 	inline uint64_t id() const
 	{
@@ -488,7 +490,9 @@ class Network {
 	};
 	_IncomingConfigChunk _incomingConfigChunks[ZT_NETWORK_MAX_INCOMING_UPDATES];
 
-	bool _destroyed;
+	std::atomic<bool> _destroyed;
+	Mutex _configSaveLock;   // serialize state writes with destroy() without holding _lock across I/O
+	bool _needsMembershipMarker = false;
 
 	enum { NETCONF_FAILURE_NONE, NETCONF_FAILURE_ACCESS_DENIED, NETCONF_FAILURE_NOT_FOUND, NETCONF_FAILURE_INIT_FAILED, NETCONF_FAILURE_AUTHENTICATION_REQUIRED } _netconfFailure;
 	int _portError;	  // return value from port config callback

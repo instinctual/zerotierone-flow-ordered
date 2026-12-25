@@ -670,26 +670,24 @@ Network::Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void
 		_incomingConfigChunks[i].ts = 0;
 	}
 
+	const uint64_t stateId[2] = { nwid, 0 };
 	if (nconf) {
 		this->setConfiguration(tPtr, *nconf, false);
 		_lastConfigUpdate = 0;	 // still want to re-request since it's likely outdated
 	}
 	else {
-		uint64_t tmp[2];
-		tmp[0] = nwid;
-		tmp[1] = 0;
-
-		bool got = false;
 		Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>* dict = new Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>();
 		try {
-			int n = RR->node->stateObjectGet(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, tmp, dict->unsafeData(), ZT_NETWORKCONFIG_DICT_CAPACITY - 1);
+			const int n = RR->node->stateObjectGet(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, stateId, dict->unsafeData(), ZT_NETWORKCONFIG_DICT_CAPACITY - 1);
+			// Even an empty .conf is an intentional membership. Never replace
+			// existing state with a marker just because it didn't parse.
+			_needsMembershipMarker = (n == -1);
 			if (n > 1) {
 				NetworkConfig* nconf = new NetworkConfig();
 				try {
 					if (nconf->fromDictionary(*dict)) {
 						this->setConfiguration(tPtr, *nconf, false);
 						_lastConfigUpdate = 0;	 // still want to re-request an update since it's likely outdated
-						got = true;
 					}
 				}
 				catch (...) {
@@ -700,10 +698,6 @@ Network::Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void
 		catch (...) {
 		}
 		delete dict;
-
-		if (! got) {
-			RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, tmp, "\n", 1);
-		}
 	}
 
 	if (! _portInitialized) {
@@ -714,7 +708,25 @@ Network::Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void
 		_portInitialized = true;
 	}
 
+	_needsMembershipMarker = _needsMembershipMarker && ! _portError;
 	Metrics::network_num_joined++;
+}
+
+void Network::persistMembership(void* tPtr)
+{
+	// Only remember a fresh join after UP and insertion into Node's map
+	// succeed. A concurrent save of a real configuration takes precedence.
+	Mutex::Lock save(_configSaveLock);
+	if (_needsMembershipMarker && ! _destroyed) {
+		const uint64_t stateId[2] = { _id, 0 };
+		try {
+			RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, stateId, "\n", 1);
+			_needsMembershipMarker = false;
+		}
+		catch (...) {
+			// Persistence is best effort; the port is already up.
+		}
+	}
 }
 
 Network::~Network()
@@ -1221,23 +1233,22 @@ uint64_t Network::handleConfigChunk(void* tPtr, const uint64_t packetId, const A
 
 int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveToDisk)
 {
-	if (_destroyed) {
-		return 0;
-	}
-
 	// _lock is NOT locked when this is called
 	try {
 		if ((nconf.issuedTo != RR->identity.address()) || (nconf.networkId != _id)) {
 			return 0;	// invalid config that is not for us or not for this network
-		}
-		if (_config == nconf) {
-			return 1;	// OK config, but duplicate of what we already have
 		}
 
 		ZT_VirtualNetworkConfig ctmp;
 		bool oldPortInitialized;
 		{	// do things that require lock here, but unlock before calling callbacks
 			Mutex::Lock _l(_lock);
+			if (_destroyed) {
+				return 0;
+			}
+			if (! _portError && _config == nconf) {
+				return 1;	// OK config, but duplicate of what we already have
+			}
 
 			_config = nconf;
 			_lastConfigUpdate = RR->node->now();
@@ -1246,11 +1257,18 @@ int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveT
 			oldPortInitialized = _portInitialized;
 			_portInitialized = true;
 
+			// This callback is a new attempt. Don't copy a previous setup
+			// failure into the service's cached status on successful recovery.
+			_portError = 0;
 			_externalConfig(&ctmp);
 		}
 
-		_portError = RR->node->configureVirtualNetworkPort(tPtr, _id, &_uPtr, (oldPortInitialized) ? ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE : ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP, &ctmp);
-		_authenticationURL = nconf.authenticationURL;
+		const int portError = RR->node->configureVirtualNetworkPort(tPtr, _id, &_uPtr, (oldPortInitialized) ? ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE : ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP, &ctmp);
+		{
+			Mutex::Lock _l(_lock);
+			_portError = portError;
+			_authenticationURL = nconf.authenticationURL;
+		}
 
 		if (saveToDisk) {
 			Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>* const d = new Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>();
@@ -1259,7 +1277,13 @@ int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveT
 					uint64_t tmp[2];
 					tmp[0] = _id;
 					tmp[1] = 0;
-					RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, tmp, d->data(), d->sizeBytes());
+					// A leave can race the port callback or serialization. Finish
+					// this write before destroy() returns, or skip it entirely.
+					Mutex::Lock save(_configSaveLock);
+					if (! _destroyed) {
+						RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, tmp, d->data(), d->sizeBytes());
+						_needsMembershipMarker = false;
+					}
 				}
 			}
 			catch (...) {
@@ -1626,6 +1650,7 @@ Membership::AddCredentialResult Network::addCredential(void* tPtr, const Address
 
 void Network::destroy()
 {
+	Mutex::Lock save(_configSaveLock);
 	Mutex::Lock _l(_lock);
 	_destroyed = true;
 }

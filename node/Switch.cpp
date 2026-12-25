@@ -14,6 +14,7 @@
 #include "Metrics.hpp"
 #include "Node.hpp"
 #include "Packet.hpp"
+#include "PacketMultiplexer.hpp"
 #include "Peer.hpp"
 #include "RuntimeEnvironment.hpp"
 #include "SelfAwareness.hpp"
@@ -487,12 +488,14 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 					adv[42] = (checksum >> 8) & 0xff;
 					adv[43] = checksum & 0xff;
 
-					//
-					// call on separate background thread
-					// this prevents problems related to trying to do rx while inside of doing tx, such as acquiring same lock recursively
-					//
-
+#ifdef __LINUX__
+					// Linux TAP writes are nonblocking. The multiplexer either delivers
+					// synchronously or queues its own copy and pins this network.
+					RR->pm->putFrame(tPtr, network, peerMac, from, ZT_ETHERTYPE_IPV6, 0, adv, 72, flowId);
+#else
+					// Other drivers may hold a lock in the TX callback.
 					std::thread([=]() { RR->node->putFrame(tPtr, network->id(), network->userPtr(), peerMac, from, ZT_ETHERTYPE_IPV6, 0, adv, 72); }).detach();
+#endif
 
 					return;	  // NDP emulation done. We have forged a "fake" reply, so no need to send actual NDP query.
 				}	// else no NDP emulation
@@ -522,12 +525,12 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 		RR->mc->send(tPtr, RR->node->now(), network, Address(), multicastGroup, (fromBridged) ? from : MAC(), etherType, data, len);
 	}
 	else if (to == network->mac()) {
-		// Destination is this node, so just reinject it
-
-		//
-		// same pattern as putFrame call above
-		//
+		// Destination is this node. Do not retain the TAP reader's scratch buffer.
+#ifdef __LINUX__
+		RR->pm->putFrame(tPtr, network, from, to, etherType, vlanId, data, len, flowId);
+#else
 		std::thread([=]() { RR->node->putFrame(tPtr, network->id(), network->userPtr(), from, to, etherType, vlanId, data, len); }).detach();
+#endif
 	}
 	else if (to[0] == MAC::firstOctetForNetwork(network->id())) {
 		// Destination is another ZeroTier peer on the same network

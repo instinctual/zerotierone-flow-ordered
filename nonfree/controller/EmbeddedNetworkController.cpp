@@ -536,7 +536,7 @@ EmbeddedNetworkController::EmbeddedNetworkController(Node* node, const char* ztP
 	, _expiringSoon()
 	, _expiringSoon_l()
 	, _rc(rc)
-	, _ssoExpiryRunning(true)
+	, _running(true)
 	, _ssoExpiry(std::thread(&EmbeddedNetworkController::_ssoExpiryThread, this))
 
 #ifdef CENTRAL_CONTROLLER_REQUEST_BENCHMARK
@@ -568,13 +568,19 @@ EmbeddedNetworkController::EmbeddedNetworkController(Node* node, const char* ztP
 
 EmbeddedNetworkController::~EmbeddedNetworkController()
 {
-	std::lock_guard<std::mutex> l(_threads_l);
-	_queue.stop();
+	{
+		// Workers can re-enter request() during member updates. Stop accepting
+		// new work under the lock, but never hold it while joining them.
+		std::lock_guard<std::mutex> l(_threads_l);
+		_running = false;
+		_queue.stop();
+	}
 	for (auto t = _threads.begin(); t != _threads.end(); ++t) {
 		t->join();
 	}
-	_ssoExpiryRunning = false;
 	_ssoExpiry.join();
+	for (auto* pending : _queue.drain())
+		delete pending;
 }
 
 void EmbeddedNetworkController::setSSORedirectURL(const std::string& url)
@@ -623,8 +629,6 @@ void EmbeddedNetworkController::request(uint64_t nwid, const InetAddress& fromAd
 
 	if (((! _signingId) || (! _signingId.hasPrivate())) || (_signingId.address().toInt() != (nwid >> 24)) || (! _sender))
 		return;
-	_startThreads();
-
 	const int64_t now = OSUtils::now();
 
 	if (requestPacketId) {
@@ -636,6 +640,10 @@ void EmbeddedNetworkController::request(uint64_t nwid, const InetAddress& fromAd
 		ms.lastRequestTime = now;
 	}
 
+	std::lock_guard<std::mutex> l(_threads_l);
+	if (! _running)
+		return;
+	_startThreads();
 	_RQEntry* qe = new _RQEntry;
 	qe->nwid = nwid;
 	qe->requestPacketId = requestPacketId;
@@ -2297,7 +2305,7 @@ void EmbeddedNetworkController::_startThreads()
 	auto span = tracer->StartSpan("embedded_network_controller::_startThreads");
 	auto scope = tracer->WithActiveSpan(span);
 
-	std::lock_guard<std::mutex> l(_threads_l);
+	// The caller holds _threads_l through queue insertion.
 	if (! _threads.empty()) {
 		return;
 	}
@@ -2335,7 +2343,7 @@ void EmbeddedNetworkController::_startThreads()
 
 void EmbeddedNetworkController::_ssoExpiryThread()
 {
-	while (_ssoExpiryRunning) {
+	while (_running) {
 		auto provider = opentelemetry::trace::Provider::GetTracerProvider();
 		auto tracer = provider->GetTracer("embedded_network_controller");
 		auto span = tracer->StartSpan("embedded_network_controller::_ssoExpiryThread");
