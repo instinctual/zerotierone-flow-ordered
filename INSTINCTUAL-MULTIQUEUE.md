@@ -38,6 +38,43 @@ The service logs the active queue count at startup, for example:
 Configured 2 Linux TAP queues for ztabcdefgh (separate injector)
 ```
 
+### Incoming frames
+
+Starting with revision 6, the Linux post-decode workers also share unbonded
+TCP and UDP traffic. For complete IPv4 and IPv6 packets without an explicit
+flow ID, the local queue uses the network ID, addresses, protocol and ports.
+This is independent of physical path selection, bonding and QoS. A single
+stable flow stays on one worker. Physical UDP reception and decoding are
+still handled by the service thread.
+
+Revision 7 accepts a UDP length from eight bytes through the remaining IP
+payload length for steering. Linux can deliver a shorter UDP datagram and
+discard trailing IP payload. Revision 6 sent that case to a fallback worker,
+which could let adjacent packets in a flow overtake each other. The change
+does not rewrite frame bytes. A truncated header, an undersized UDP length
+or a length beyond the IP packet still takes the fallback, even if there
+is Ethernet padding.
+
+Inner IP fragments share a fallback queue because not all fragments carry
+ports. On transitions between complete and fragmented packets, the producer
+waits for outstanding deliveries in the matching address bucket. There are
+256 fixed buckets; collisions can delay unrelated traffic. Unparsed packets
+retain the original fallback and explicit flow IDs are unchanged. The guard
+does not undo reordering or loss that happened before dispatch.
+
+The Linux service also reconciles managed IPs during the periodic interface
+refresh. Failed address changes are retried. Conflicting prefixes on the
+same managed IP resolve to the most specific valid prefix.
+
+### Optional multipath bonding
+
+Paths can outlive the UDP socket that received their traffic. Revision 7
+looks up the interface and port together in the current binding set. A
+withdrawn binding cannot nominate a path. When a path is removed, the bond
+rebuilds its selection map and forgets flows on removed paths. The next
+packet can use a surviving path, including one without a quality score.
+This does not enable bonding or change the unbonded flow key.
+
 ## Configuration
 
 Use the normal ZeroTier `local.conf` settings:
@@ -57,6 +94,13 @@ effective count is one. With multicore enabled, a value below two or at least
 the reported CPU count falls back to two on machines with at least four CPUs,
 otherwise one. Restart after changing concurrency.
 
+On a four-vCPU VM, two readers with pinning enabled are restricted to
+guest CPUs 0 and 1. That does not reserve physical cores or pin the main
+receive thread. With pinning off, Linux can move a busy reader to another
+available vCPU without moving its flow to another TAP queue. A single
+stream using one reader is expected. Compare like-for-like workloads
+before changing affinity; see [relay measurements](LATENCY-TRIALS.md).
+
 ## Physical UDP socket buffers
 
 The physical UDP sockets request a 4 MiB receive buffer and a 2 MiB send
@@ -70,6 +114,12 @@ Additional send capacity can hold more packets during sustained downstream
 congestion. Low-latency deployments should monitor `UdpSndbufErrors` and socket
 `Send-Q`; a persistent queue indicates that the underlying bottleneck should be
 addressed instead of adding more buffering.
+
+On Linux, the existing metrics endpoint reports `zt_udp_send_errors` by
+`reason` (EAGAIN, ENOBUFS, EINTR, EMSGSIZE or other), counting failed
+sendto calls. `zt_udp_send_failed` counts datagrams that no binding could
+send, including when there was no binding. These counters can differ when
+ZeroTier tries several sockets. Neither counts end-to-end packet loss.
 
 Starting with `+instinctual4`, the Linux daemon checks two host-wide limits
 on each start, including after upgrades and reboots. Before dropping privileges
@@ -99,13 +149,14 @@ sudo ss -HuanmpO | grep zerotier-one
 
 ## Package version
 
-The Debian candidate is `1.16.2+instinctual5+ubuntu<release>` and upgrades
-`+instinctual4`. The application version remains `1.16.2`.
+The Debian candidate is `1.16.2+instinctual7+ubuntu<release>` and upgrades
+`+instinctual6`. The application version remains `1.16.2`.
 
 In a fresh snapshot on the Builder inside the matching Ubuntu userspace, run
 `bash ci/scripts/build-ubuntu-deb.sh 24.04.4` or substitute `26.04`. Use the
 external Rust toolchain and locked dependencies described in the build notes.
 Run `./zerotier-tap-test --new-netns` with permission to create a fresh network
-namespace, open /dev/net/tun and configure the link. The test uses 64 private
-UDP flows, checks reader affinity across replies, stresses shutdown and checks
-descriptor counts. It never joins a ZeroTier network.
+namespace, open /dev/net/tun and configure the link. The test uses 128 private
+UDP flows, checks every reader at concurrency two and four, exercises managed
+addresses and routes, stresses shutdown and checks descriptor counts.
+It never joins a ZeroTier network.
