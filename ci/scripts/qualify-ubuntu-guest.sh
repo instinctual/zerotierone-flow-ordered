@@ -1,17 +1,34 @@
 #!/bin/bash
 # Destructive guest-only lifecycle test. Boot a throwaway machine with only lo.
-# Boot with four vCPUs and zt6-disposable. Preload sysctl.d with RX/TX maxima
+# Boot with four vCPUs and zt7-disposable. Preload sysctl.d with RX/TX maxima
 # 212992/262144 and defaults 180224/184320; install iproute2, strace and kmod.
 # /test holds both DEBs, the matching TAP test, single.conf, multicore.conf
 # and readonly.conf (ProtectKernelTunables=yes). Both configs use 127.0.0.1
-# and ::1 with secondaryPort 19993 and port mapping off. +6 uses 2 workers.
+# and ::1 with secondaryPort 19993 and port mapping off. +7 uses 2 workers.
 set -Eeuo pipefail
-grep -qw zt6-disposable /proc/cmdline
+grep -Eq '(^|[[:space:]])zt7-disposable([[:space:]]|$)' /proc/cmdline
 test "$(systemd-detect-virt --vm)" = kvm || test "$(systemd-detect-virt --vm)" = qemu
 test "$(ls /sys/class/net)" = lo
 test "$(nproc)" -eq 4
-cd /test
 trap 'echo "ZT QUALIFICATION FAILED at $LINENO: $BASH_COMMAND"; journalctl -b -u zerotier-one -n 25 --no-pager; ss -uanmp; systemctl --no-block poweroff' ERR
+cd /test
+baseline=(./zerotier-one_1.16.2+instinctual6+ubuntu*_amd64.deb)
+test "${#baseline[@]}" -eq 1
+test -f "${baseline[0]}"
+candidate=${baseline[0]/instinctual6/instinctual7}
+test -f "$candidate"
+version=$(dpkg-deb -f "$candidate" Version)
+test "$candidate" = "./zerotier-one_${version}_amd64.deb"
+test "$(dpkg-deb -f "${baseline[0]}" Version)" = "${version/instinctual7/instinctual6}"
+source /etc/os-release
+[[ "$ID" == ubuntu && "$version" =~ ^1\.16\.2\+instinctual7\+ubuntu([0-9]+\.[0-9]+(\.[0-9]+)?)$ ]]
+release=${BASH_REMATCH[1]}
+[[ "$release" == "$VERSION_ID" || "$release" == "$VERSION_ID".* ]]
+test "$(dpkg --print-architecture)" = amd64
+for deb in "${baseline[0]}" "$candidate"; do
+    test "$(dpkg-deb -f "$deb" Package)" = zerotier-one
+    test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+done
 uname -r
 cat /proc/sys/kernel/random/boot_id
 sha256sum ./*.deb
@@ -70,16 +87,16 @@ fi
 test ! -e /var/lib/zerotier-one/identity.secret
 /test/zerotier-tap-test
 install -Dm644 /test/single.conf /var/lib/zerotier-one/local.conf
-dpkg -i ./zerotier-one_*instinctual5*.deb
+dpkg -i "${baseline[0]}"
 verify baseline 4194304 2097152 8388608 4194304
 # Leave the baseline's unmodified single-core path before enabling the new workers.
 install -m 0644 /test/multicore.conf /var/lib/zerotier-one/local.conf
 sysctl -w net.core.rmem_max=212992 net.core.wmem_max=262144
 old=$(mainpid)
 cp /var/lib/zerotier-one/identity.public /test/old.public
-dpkg -i ./zerotier-one_*instinctual6*.deb
+dpkg -i "$candidate"
 test "$(mainpid)" != "$old"
-dpkg -s zerotier-one | grep '^Version: 1.16.2+instinctual6+ubuntu'
+test "$(dpkg-query -W -f='${Version}' zerotier-one)" = "$version"
 systemctl is-enabled "$service"
 verify upgrade 4194304 2097152 8388608 4194304
 cmp /var/lib/zerotier-one/identity.public /test/old.public

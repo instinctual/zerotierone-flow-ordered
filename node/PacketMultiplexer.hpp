@@ -65,6 +65,7 @@ class PacketMultiplexer {
 	std::vector<std::thread> _rxThreads;
 	std::mutex _pool_m;
 #ifdef __LINUX__
+	friend struct DeliveryWaiterTest;   // Observe shutdown preconditions without timing guesses.
 	// Bounded by address-hash buckets, not by traffic or peer count. All
 	// fields below use the same lock as packet checkout and recycling.
 	struct OrderBucket {

@@ -499,9 +499,10 @@ class Bond {
 	 * @param policyAlias Policy in use
 	 * @param localSocket Local source socket
 	 * @param createIfNeeded Whether a Link object is created if the name wasn't previously in the link map
-	 * @return Physical link definition
+	 * @param localPort Optional host-order port from the same binding as the name
+	 * @return Physical link definition, or null if the binding is gone
 	 */
-	SharedPtr<Link> getLinkBySocket(const std::string& policyAlias, uint64_t localSocket, bool createIfNeeded);
+	SharedPtr<Link> getLinkBySocket(const std::string& policyAlias, uint64_t localSocket, bool createIfNeeded = false, uint16_t* localPort = nullptr);
 
 	/**
 	 * Gets a reference to a physical link definition given its human-readable system name.
@@ -513,8 +514,6 @@ class Bond {
 	static SharedPtr<Link> getLinkByName(const std::string& policyAlias, const std::string& ifname);
 
   private:
-	static Phy<Bond*>* _phy;
-
 	static Mutex _bonds_m;
 	static Mutex _links_m;
 

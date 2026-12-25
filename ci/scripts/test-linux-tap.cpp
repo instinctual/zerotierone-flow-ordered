@@ -5,7 +5,7 @@
 
 // Standalone Linux integration test. Requires iproute2 and multiqueue /dev/net/tun.
 // make -f make-linux.mk zerotier-tap-test
-// sudo ./zerotier-tap-test --new-netns   (or no arguments in a NIC-free zt6-disposable VM)
+// sudo ./zerotier-tap-test --new-netns   (or no arguments in a NIC-free zt7-disposable VM)
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -47,7 +47,8 @@ using namespace std::chrono_literals;
 using ZeroTier::LinuxEthernetTap;
 using ZeroTier::MAC;
 
-constexpr unsigned int flows = 64;
+// Use many more tuples than readers: the kernel chooses queues by hash.
+constexpr unsigned int flows = 128;
 constexpr int mtu = 2800;   // Deliberately different from the TAP default.
 constexpr unsigned int localPort = 21000, peerPort = 22000;
 const MAC localMac(0x020000000001ULL), peerMac(0x020000000002ULL);
@@ -69,9 +70,9 @@ void isolate(int argc, char** argv)
 	else {
 		std::ifstream cmdline("/proc/cmdline");
 		std::string word;
-		while (cmdline >> word && word != "zt6-disposable") {}
-		if (argc != 1 || word != "zt6-disposable")
-			fail("requires a zt6-disposable VM or explicit --new-netns");
+		while (cmdline >> word && word != "zt7-disposable") {}
+		if (argc != 1 || word != "zt7-disposable")
+			fail("requires a zt7-disposable VM or explicit --new-netns");
 	}
 	auto* interfaces = if_nameindex();
 	if (! interfaces || ! interfaces[0].if_index || std::strcmp(interfaces[0].if_name, "lo") || interfaces[1].if_index)
@@ -380,8 +381,8 @@ void exercise(unsigned int round)
 	producer.join();
 	close(fd);
 	const std::set<std::thread::id> readers(state.owners.begin(), state.owners.end());
-	if (readers.size() < 2)
-		fail("flows did not spread across readers");
+	if (readers.size() != workers)
+		fail("flows did not reach every configured TAP reader");
 	std::printf("round %u: %u UDP round trips, %zu readers, %u load callbacks, teardown %lld ms\n", round, flows * sequence, readers.size(), state.load, (long long)elapsed.count());
 }
 

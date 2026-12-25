@@ -28,8 +28,6 @@ static unsigned char s_freeRandomByteCounter = 0;
 int Bond::_minReqMonitorInterval = ZT_BOND_FAILOVER_DEFAULT_INTERVAL;
 uint8_t Bond::_defaultPolicy = ZT_BOND_POLICY_NONE;
 
-Phy<Bond*>* Bond::_phy;
-
 Binder* Bond::_binder;
 
 Mutex Bond::_bonds_m;
@@ -213,11 +211,12 @@ void Bond::startBond()
 	_run = true;
 }
 
-SharedPtr<Link> Bond::getLinkBySocket(const std::string& policyAlias, uint64_t localSocket, bool createIfNeeded = false)
+SharedPtr<Link> Bond::getLinkBySocket(const std::string& policyAlias, uint64_t localSocket, bool createIfNeeded, uint16_t* localPort)
 {
-	Mutex::Lock _l(_links_m);
 	char ifname[ZT_MAX_PHYSIFNAME] = {};
-	_binder->getIfName((PhySocket*)((uintptr_t)localSocket), ifname, sizeof(ifname) - 1);
+	if (! _binder || ! _binder->getBinding(localSocket, ifname, sizeof(ifname), localPort))
+		return SharedPtr<Link>();
+	Mutex::Lock _l(_links_m);
 	std::string ifnameStr(ifname);
 	auto search = _interfaceToLinkMap[policyAlias].find(ifnameStr);
 	if (search == _interfaceToLinkMap[policyAlias].end()) {
@@ -294,7 +293,8 @@ void Bond::nominatePathToBond(const SharedPtr<Path>& path, int64_t now)
 	/**
 	 * Ensure the link is allowed and the path is not already present
 	 */
-	if (! RR->bc->linkAllowed(_policyAlias, getLinkBySocket(_policyAlias, path->localSocket(), true))) {
+	uint16_t localPort = 0;
+	if (! RR->bc->linkAllowed(_policyAlias, getLinkBySocket(_policyAlias, path->localSocket(), true, &localPort))) {
 		debug("link %s is not allowed according to user-specified rules", pathToStr(path).c_str());
 		return;
 	}
@@ -340,7 +340,7 @@ void Bond::nominatePathToBond(const SharedPtr<Path>& path, int64_t now)
 						_paths[i].ipvPref = sl->ipvPref();
 						_paths[i].mode = sl->mode();
 						_paths[i].enabled = sl->enabled();
-						_paths[i].localPort = _phy->getLocalPort((PhySocket*)((uintptr_t)path->localSocket()));
+						_paths[i].localPort = localPort;
 						_paths[i].onlyPathOnLink = ! bFoundCommonLink;
 					}
 				}
@@ -435,7 +435,8 @@ SharedPtr<Path> Bond::getAppropriatePath(int64_t now, int32_t flowId)
 			unsigned char entropy;
 			Utils::getSecureRandom(&entropy, 1);
 			SharedPtr<Flow> flow = createFlow(ZT_MAX_PEER_NETWORK_PATHS, flowId, entropy, now);
-			_flows[flowId] = flow;
+			if (! flow)
+				return SharedPtr<Path>();
 			return _paths[flow->assignedPath].p;
 		}
 	}
@@ -623,7 +624,7 @@ bool Bond::assignFlowToBondedPath(SharedPtr<Flow>& flow, int64_t now, bool reass
 		int nextBestQualIdx = ZT_MAX_PEER_NETWORK_PATHS;
 
 		if (reassign) {
-			log("attempting to re-assign out-flow %04x previously on idx %d (%u / %zu flows)", flow->id, flow->assignedPath, _paths[_realIdxMap[flow->assignedPath]].assignedFlowCount, _flows.size());
+			log("attempting to re-assign out-flow %04x previously on idx %d (%u / %zu flows)", flow->id, flow->assignedPath, _paths[flow->assignedPath].assignedFlowCount, _flows.size());
 		}
 		else {
 			debug("attempting to assign flow for the first time");
@@ -644,14 +645,16 @@ bool Bond::assignFlowToBondedPath(SharedPtr<Flow>& flow, int64_t now, bool reass
 				bondedIdx = abs((int)((entropy + offset) % (_numBondedPaths)));
 			}
 			// debug("idx=%d, offset=%d, randomCap=%f, actualCap=%f", bondedIdx, offset, randomLinkCapacity, _paths[_realIdxMap[bondedIdx]].relativeLinkCapacity);
-			if (! _paths[_realIdxMap[bondedIdx]].p) {
+			if (_realIdxMap[bondedIdx] >= ZT_MAX_PEER_NETWORK_PATHS || ! _paths[_realIdxMap[bondedIdx]].p) {
+				++offset;
 				continue;
 			}
 			if (! _paths[_realIdxMap[bondedIdx]].shouldAvoid && randomLinkCapacity <= _paths[_realIdxMap[bondedIdx]].relativeLinkCapacity) {
 				// debug("  assign out-flow %04x to link %s (%u / %zu flows)", flow->id, pathToStr(_paths[_realIdxMap[bondedIdx]].p).c_str(), _paths[_realIdxMap[bondedIdx]].assignedFlowCount, _flows.size());
 				break;	 // Acceptable -- No violation of quality spec
 			}
-			if (_paths[_realIdxMap[bondedIdx]].relativeQuality > bestQuality) {
+			// After withdrawal the surviving link may not have a score yet.
+			if (nextBestQualIdx == ZT_MAX_PEER_NETWORK_PATHS || _paths[_realIdxMap[bondedIdx]].relativeQuality > bestQuality) {
 				bestQuality = _paths[_realIdxMap[bondedIdx]].relativeQuality;
 				nextBestQualIdx = bondedIdx;
 				// debug("    recording next-best link %f idx %d", _paths[_realIdxMap[bondedIdx]].relativeQuality, bondedIdx);
@@ -666,6 +669,8 @@ bool Bond::assignFlowToBondedPath(SharedPtr<Flow>& flow, int64_t now, bool reass
 		}
 		else {
 			// We were (unable) to find a path that didn't violate at least one quality requirement, will choose next best option
+			if (nextBestQualIdx == ZT_MAX_PEER_NETWORK_PATHS)
+				return false;
 			flow->assignPath(_realIdxMap[nextBestQualIdx], now);
 			++(_paths[_realIdxMap[nextBestQualIdx]].assignedFlowCount);
 			// debug("       UNABLE to find, will use link %f idx %d", _paths[_realIdxMap[nextBestQualIdx]].relativeQuality, nextBestQualIdx);
@@ -707,8 +712,9 @@ SharedPtr<Bond::Flow> Bond::createFlow(int pathIdx, int32_t flowId, unsigned cha
 	 * Add a flow when no path was provided. This means that it is an outgoing packet
 	 * and that it is up to the local peer to decide how to load-balance its transmission.
 	 */
-	else {
-		assignFlowToBondedPath(flow, now);
+	else if (! assignFlowToBondedPath(flow, now)) {
+		_flows.erase(flowId);
+		return SharedPtr<Flow>();
 	}
 	return flow;
 }
@@ -977,6 +983,7 @@ void Bond::curateBond(int64_t now, bool rebuildBond)
 {
 	uint8_t tmpNumAliveLinks = 0;
 	uint8_t tmpNumTotalLinks = 0;
+	bool removedPath = false;
 
 	/**
 	 * Update path state variables. State variables are used so that critical
@@ -995,17 +1002,17 @@ void Bond::curateBond(int64_t now, bool rebuildBond)
 		 * Remove expired or invalid links from bond
 		 */
 		SharedPtr<Link> link = getLink(_paths[i].p);
+		const bool expired = ! inTrial && now - _paths[i].lastEligibility > ZT_PEER_EXPIRED_PATH_TRIAL_PERIOD;
 		if (! link) {
 			log("link is no longer valid, removing from bond");
 			_paths[i].p->_valid = false;
-			_paths[i] = NominatedPath();
-			_paths[i].p = SharedPtr<Path>();
-			continue;
 		}
-		if ((now - _paths[i].lastEligibility) > (ZT_PEER_EXPIRED_PATH_TRIAL_PERIOD) && ! inTrial) {
+		else if (expired) {
 			log("link (%s) has expired or is invalid, removing from bond", pathToStr(_paths[i].p).c_str());
+		}
+		if (! link || expired) {
 			_paths[i] = NominatedPath();
-			_paths[i].p = SharedPtr<Path>();
+			removedPath = true;
 			continue;
 		}
 
@@ -1070,6 +1077,20 @@ void Bond::curateBond(int64_t now, bool rebuildBond)
 			_paths[i].adjustRefractoryPeriod(now, _defaultPathRefractoryPeriod, false);
 		}
 		_paths[i].eligible = currEligibility;
+	}
+
+	if (removedPath) {
+		// A surviving link must not keep the old slot map alive. Forget
+		// only flows on removed paths, before the slots can be reused.
+		rebuildBond = true;
+		Mutex::Lock lock(_flows_m);
+		for (auto it = _flows.begin(); it != _flows.end();) {
+			const int slot = it->second->assignedPath;
+			if (slot < 0 || slot >= ZT_MAX_PEER_NETWORK_PATHS || ! _paths[slot].p)
+				it = _flows.erase(it);
+			else
+				++it;
+		}
 	}
 
 	/**
@@ -1321,7 +1342,7 @@ void Bond::estimatePathQuality(int64_t now)
 		if (_paths[i].p && _paths[i].allowed()) {
 			SharedPtr<Link> link = RR->bc->getLinkBySocket(_policyAlias, _paths[i].p->localSocket());
 			if (link) {
-				float relativeCapacity = (link->capacity() / (float)maxObservedLinkCap);
+				const float relativeCapacity = maxObservedLinkCap > 0 ? link->capacity() / (float)maxObservedLinkCap : 0.0f;
 				link->setRelativeCapacity(relativeCapacity);
 				_paths[i].relativeLinkCapacity = relativeCapacity;
 			}

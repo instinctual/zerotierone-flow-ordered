@@ -81,7 +81,10 @@ inline unsigned int queueKey(uint64_t nwid, unsigned int etherType, const void* 
 	// Validate against the IP length, not any trailing Ethernet padding.
 	if (! fragment) {
 		if (proto == 17 && pos + 8 <= end) {
-			if (read16(ip + pos + 4) != end - pos)
+			// Linux accepts a shorter UDP datagram and trims trailing IP
+			// payload. Such packets still belong to the same transport flow.
+			const unsigned int udpLen = read16(ip + pos + 4);
+			if (udpLen < 8 || udpLen > end - pos)
 				return flowId;
 		}
 		else if (proto == 6 && pos + 20 <= end) {

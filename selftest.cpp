@@ -63,6 +63,7 @@ using namespace ZeroTier;
 #include "ci/scripts/test-delivery-workers.hpp"
 #ifndef ZT_EXTOSDEP
 #include "ci/scripts/test-linux-netlink.hpp"
+#include "node/Bond.hpp"
 #endif
 #endif
 
@@ -1468,9 +1469,11 @@ static unsigned long phyTestTcpConnectFailCount = 0;
 static unsigned long phyTestTcpAcceptCount = 0;
 struct TestPhyHandlers {
 	Phy<TestPhyHandlers*>* phy;
+	uintptr_t lastUdpSocket = 0;
 
 	inline void phyOnDatagram(PhySocket* sock, void** uptr, const struct sockaddr* localAddr, const struct sockaddr* from, void* data, unsigned long len)
 	{
+		lastUdpSocket = reinterpret_cast<uintptr_t>(sock);
 		if (*uptr && (len == ZT_TEST_PHY_UDP_PACKET_SIZE) && ! memcmp(data, *uptr, len))
 			++phyTestUdpPacketCount;
 	}
@@ -1709,6 +1712,86 @@ static bool testPhyClosedSocketCleanup(Phy<TestPhyHandlers*>& phy, PhySocket* ac
 	return true;
 }
 
+#if defined(__LINUX__) && ! defined(ZT_EXTOSDEP)
+static bool testBondBindings(TestPhyHandlers& handlers, PhySocket* sender, const sockaddr_in& local)
+{
+	const auto fail = [](const char* reason) {
+		std::cerr << "[phy] Bond binding regression: " << reason << std::endl;
+		return false;
+	};
+	// Bind two other addresses in Linux's loopback /8 on the sender's
+	// ephemeral port. Explicit bindings have a valid but empty device name.
+	struct ExplicitOnly {
+		bool shouldBindInterface(const char*, const InetAddress&) const { return false; }
+	} checker;
+	auto& phy = *handlers.phy;
+	unsigned int port = ntohs(local.sin_port);
+	const InetAddress first(inet_addr("127.0.0.2"), port), second(inet_addr("127.0.0.3"), port);
+	Binder binder;
+	binder.refresh(phy, &port, 1, { first, second }, checker);
+	auto callbacks = localTestCallbacks();
+	ZT_Node_Config config {};
+	Node node(nullptr, nullptr, &config, &callbacks, 1);
+	// Only leaf peers can bond. The node's built-in root peers cannot.
+	Identity remote;
+	remote.generate();
+	const SharedPtr<Peer> peer(new Peer(node.RR, node.RR->identity, remote));
+	Bond controller(node.RR, ZT_BOND_POLICY_BALANCE_XOR, peer);
+	Bond aware(node.RR, ZT_BOND_POLICY_BALANCE_AWARE, peer);
+	Bond::setBinder(&binder);
+	struct ResetBinder {
+		~ResetBinder() { Bond::setBinder(nullptr); }
+	} reset;
+	const auto receive = [&](const InetAddress& addr) {
+		handlers.lastUdpSocket = 0;
+		if (phy.udpSend(sender, reinterpret_cast<const sockaddr*>(&addr), "x", 1))
+			phy.poll(500);
+		return handlers.lastUdpSocket;
+	};
+	const auto a = receive(first);
+	const auto b = receive(second);
+	if (! a || ! b || a == b)
+		return fail("missing loopback socket tokens");
+	const SharedPtr<Path> retained(new Path(static_cast<int64_t>(a), first));
+	const SharedPtr<Path> survivor(new Path(static_cast<int64_t>(b), second));
+	const auto lookup = [&](uint64_t token, bool present) {
+		uint16_t got = 1;
+		auto link = controller.getLinkBySocket("binding-selftest", token, true, &got);
+		return present ? link && got == port : ! link && ! got;
+	};
+	if (! lookup(a, true) || ! lookup(b, true) || ! lookup(0, false) || ! lookup(UINT64_MAX, false))
+		return fail("initial binding lookup");
+	controller.nominatePathToBond(retained, 1);
+	controller.nominatePathToBond(survivor, 1);
+	if (controller.getAppropriatePath(1, 0) != retained || controller.getAppropriatePath(1, 1) != survivor)
+		return fail("initial path selection");
+	// Explicit loopback bindings have no configured link capacity. Learn
+	// the initial flow on the path we are about to withdraw.
+	aware.nominatePathToBond(retained, 1);
+	aware.nominatePathToBond(survivor, 1);
+	aware.recordIncomingPacket(retained, 1, 1, Packet::VERB_FRAME, 0, 1);
+	if (aware.getAppropriatePath(1, 0) != retained)
+		return fail("initial balance-aware assignment");
+	binder.refresh(phy, &port, 1, { second }, checker);
+	if (! lookup(retained->localSocket(), false) || ! lookup(b, true))
+		return fail("binding withdrawal");
+	phy.poll(1);   // Reclaim the closed record while the Path still exists.
+	if (phy.count() != 2 || ! lookup(retained->localSocket(), false) || ! lookup(b, true) || receive(second) != b)
+		return fail("idle reclamation");
+	controller.curateBond(2, false);
+	aware.curateBond(2, false);
+	controller.nominatePathToBond(retained, 2);   // Must not re-admit the stale path.
+	for (int flow = 0; flow < 4; ++flow)
+		if (controller.getAppropriatePath(2, flow) != survivor || aware.getAppropriatePath(2, flow) != survivor)
+			return fail("flow did not transfer to surviving binding");
+	binder.closeAll(phy);
+	phy.poll(1);
+	controller.curateBond(3, false);
+	aware.curateBond(3, false);
+	return phy.count() == 1 && lookup(b, false) && ! controller.getAppropriatePath(3, 1) && ! aware.getAppropriatePath(3, 1);
+}
+#endif
+
 static int testPhy()
 {
 	char udpTestPayload[ZT_TEST_PHY_UDP_PACKET_SIZE];
@@ -1748,6 +1831,15 @@ static int testPhy()
 #endif
 	if (! testPhyClosedSocketCleanup(phy, udpListenSock, bindaddr, udpTestPayload))
 		return -1;
+
+#if defined(__LINUX__) && ! defined(ZT_EXTOSDEP)
+	std::cout << "[phy] Checking bond lookups after UDP binding withdrawal... ";
+	if (! testBondBindings(testPhyHandlers, udpListenSock, bindaddr)) {
+		std::cout << "FAILED." << std::endl;
+		return -1;
+	}
+	std::cout << "OK" << std::endl;
+#endif
 
 	std::cout << "[phy] Binding ephemeral TCP loopback socket... ";
 	PhySocket* tcpListenSock = phy.tcpListen((const struct sockaddr*)&tcpAddr);

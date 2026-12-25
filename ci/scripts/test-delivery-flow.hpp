@@ -93,6 +93,24 @@ static int testDeliveryFlow()
 			if (key() != original || queueKey(nwid, type, ip, len + 8, none) != original) {
 				return fail("per-packet fields or padding changed key");
 			}
+			if (proto == 17) {
+				// Linux trims trailing IP payload beyond the UDP length. Both
+				// forms must use the same worker and fragment ordering bucket.
+				ZeroTier::DeliveryFlow::Order full;
+				queueKey(nwid, type, ip, len, none, &full);
+				for (unsigned int udpLen : { 8U, 23U, 24U }) {
+					ip[base + 5] = udpLen;
+					ZeroTier::DeliveryFlow::Order order;
+					if (queueKey(nwid, type, ip, len, none, &order) != original || order.bucket != full.bucket || order.fragment)
+						return fail("trailing IP payload changed UDP steering");
+				}
+				for (unsigned int udpLen : { 0U, 7U, 25U }) {
+					ip[base + 5] = udpLen;
+					if (queueKey(nwid, type, ip, len + 8, none) != none)
+						return fail("invalid UDP length accepted");
+				}
+				ip[base + 5] = 24;
+			}
 			ip[v4 ? 9 : 6] = proto == 6 ? 17 : 6;
 			if (key() == original || key() == none) {
 				return fail("transport protocol ignored");
