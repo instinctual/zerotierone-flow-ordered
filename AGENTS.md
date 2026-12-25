@@ -48,6 +48,9 @@ Read [the handoff](HANDOFF.md) for the qualified source and packages,
   reboots the guest. Never run it directly on the Builder or a relay.
 - For a relay comparison, hold worker count and pinning constant, exclude
   the restart from steady-state windows and give CPU percentages a denominator.
+  Avoid running builds or test guests during the measurement. If a drop
+  burst overlaps other work, retain that result and repeat with the
+  Builder idle.
   Measure complete frames and client presentation separately. ICMP, UDP
   echoes and SRT playout are not substitutes for QUIC frame timings.
 - Delegate independent work when useful. For substantive changes, have a
@@ -57,10 +60,14 @@ Read [the handoff](HANDOFF.md) for the qualified source and packages,
 
 ## Handoff and Git
 
-Record the source commit, package hashes, test scope and remaining gaps in
-the handoff. Verify that the staged source matches what was tested. This
-fork is public: keep host identifiers, private project references and
-operational details in the ignored `HANDOFF.local.md`. Stage only
+Record the qualified source commit separately from the merge commit.
+For each target, record both the DEB and packaged executable SHA-256 values,
+test scope and remaining gaps in the handoff. Check the executable directly
+from the final DEB; a version string alone cannot distinguish rebuilds.
+Verify that the staged source matches what was tested.
+
+This fork is public: keep host identifiers, private project references
+and operational details in the ignored `HANDOFF.local.md`. Stage only
 intended files: exclude generated debhelper state, regenerated vendor scripts,
 DEBs, credentials and logs. A source merge does not authorize publishing
 packages or deploying to another machine.

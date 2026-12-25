@@ -3,8 +3,10 @@
 This fork targets ordered delivery at the Linux TAP interface for
 bidirectional UDP traffic. It is based on upstream ZeroTier One 1.16.2.
 The current Debian candidate is `1.16.2+instinctual7+ubuntu<release>`.
-Check the installed revision with `dpkg-query -W zerotier-one`;
-`zerotier-one -v` still reports the upstream version, `1.16.2`.
+Check the installed revision with `dpkg-query -W zerotier-one`.
+`zerotier-one -v` reports only the upstream version, `1.16.2`. To distinguish
+the qualified build from a preliminary build with the same package version,
+[verify the executable checksum](HANDOFF.md#verify-the-installed-build).
 
 Both Ubuntu packages passed isolated upgrade tests. One four-vCPU
 Ubuntu 26.04 video relay is running +7 with +6 available for rollback.
@@ -32,9 +34,11 @@ and `net.core.wmem_max` values. It leaves higher ceilings and both defaults
 alone. The startup log reports minimum grants across sockets and warns if
 Linux caps them. These settings do not depend on multicore mode.
 
-For a four-vCPU relay, start with these `local.conf` settings. Merge them
-into existing settings. Restarting the service interrupts traffic over the
-TAP, including any management connection using it.
+For a four-vCPU relay, start with two readers and CPU pinning off. Linux
+can then move a busy reader to another vCPU without moving its flows to
+another TAP queue. Merge these keys into the existing `local.conf` settings.
+Restarting the service interrupts traffic over the TAP, including any
+management connection using it.
 
 ```json
 {
